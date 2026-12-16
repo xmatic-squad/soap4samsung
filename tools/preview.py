@@ -2,6 +2,7 @@
 """Loopback-only browser preview; production TV builds call Soap4me directly."""
 
 import argparse
+import datetime
 import http.cookiejar
 import json
 import mimetypes
@@ -17,9 +18,9 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 API = "https://api.soap4youand.me/v2"
 SITE = "https://soap4youand.me"
-GET_ROUTES = re.compile(r"/(?:auth/check|family|soap(?:/my)?|movies|episodes/\d+)/$")
+GET_ROUTES = re.compile(r"/(?:auth/check|family|soap(?:/my)?|movies|episodes/(?:\d+|new/my))/$")
 POST_ROUTES = re.compile(r"/(?:(?:auth|play/episode/\d+(?:/savets)?|episodes/watch/full/\d+(?:/\d+)?)/|family/(?:set/[1-9]\d*/|unset))$")
-SITE_GET_ROUTES = re.compile(r"/(?:speedtest|movies/(?:\d+|new(?:/[1-9]\d{0,2})?|popular|recommendations|bookmarks))/$")
+SITE_GET_ROUTES = re.compile(r"/(?:speedtest|shedule/all|movies/(?:\d+|new(?:/[1-9]\d{0,2})?|popular|recommendations|bookmarks))/$")
 SITE_POST_ROUTES = re.compile(r"/(?:login/|speedtest/|api/v2/family/(?:set/[1-9]\d*/|unset))$")
 
 
@@ -60,6 +61,7 @@ class MockData:
         self.selected = None
         self.shows = []
         self.episodes = {}
+        self.releases = []
         self.files = set()
         genres = ("drama", "science fiction", "comedy", "family", "fantasy", "thriller",
                   "crime", "mystery", "animation", "travel", "war", "western", "history",
@@ -67,6 +69,7 @@ class MockData:
                   "sports", "nature", "horror", "medical", "supernatural", "legal", "biography",
                   "espionage", "reality", "car", "musical", "romance", "food", "space western",
                   "action and adventure")
+        today = datetime.date.today()
         for sid in range(1, 161):
             episodes = []
             for season, numbers in ((1, range(1, 7)), (2, (1, 2, 4, 5)), (3, range(1, 21))):
@@ -78,6 +81,7 @@ class MockData:
                                       "translate": 1 if number % 5 == 0 else 4})
                         self.files.add(eid)
                     episodes.append({"season": season, "episode": number,
+                                     "first_aired": (today - datetime.timedelta(days=(3 - season) * 200 + (20 - number) * 4 + sid - 1)).isoformat(),
                                      "title": f"Imaginary Signal {number:02d}",
                                      "title_ru": self.EPISODES[number - 1],
                                      "watched": int(sid % 5 == 0 or (season == 1 and number <= sid % 4)),
@@ -89,6 +93,7 @@ class MockData:
             show = {"sid": sid, "title": f"Imaginary Orbit {sid:03d}",
                     "title_ru": self.SHOWS[sid - 1] if sid <= len(self.SHOWS) else f"Экспедиция {sid:03d}",
                     "title_original": f"Imaginary Orbit {sid:03d}",
+                    "episode_runtime": "22" if sid in (1, 2) else "43",
                     "description": f"Вымышленный сериал №{sid}: экспедиция ищет сигналы на бумажной планете.",
                     "year": str(2000 + sid % 27), "watching": int(sid <= 5),
                     "genres": [genres[sid % len(genres)]], "4k": int(sid % 3 == 1),
@@ -100,6 +105,11 @@ class MockData:
             if sid % 6:
                 show.update(self.ratings(sid, strings=True))
             self.shows.append(show)
+            if sid <= 5:
+                for episode in episodes[-5:]:
+                    entry = dict(episode, sid=sid, soap=show["title"], soap_ru=show["title_ru"])
+                    del entry["watched"]
+                    self.releases.append(entry)
         self.movies = []
         for mid in range(1, 49):
             movie = {"id": mid, "title": f"Paper Comet {mid:03d}",
@@ -325,6 +335,15 @@ class Preview(BaseHTTPRequestHandler):
                     mock.selected = choice
                 return self.json_reply({"ok": 1})
             if is_site:
+                if route == "/shedule/all/":
+                    rows = "".join(
+                        f'<h2>{"Завтра" if sid == 1 else f"Через  {sid} дня"}</h2>'
+                        f'<a href="/soap/Imaginary_Orbit_{sid:03d}/" class="list-group-item">'
+                        f'<span><strong>Imaginary Orbit {sid:03d}</strong> <span class="text-muted">— s04e01</span></span>'
+                        '<span class="text-secondary small">Обратный отсчёт</span></a>'
+                        for sid in (1, 2, 3, 4))
+                    html = f'<section class="schedule-page"><div class="list-group">{rows}</div></section>'
+                    return self.reply(200, html.encode("utf-8"), "text/html; charset=UTF-8")
                 sections = {
                     "new": ("Новые фильмы", range(48, 20, -1)),
                     "popular": ("Популярное за последние 30 дней", [7, 42, 4, 13, 30, 8, 24]),
@@ -358,6 +377,8 @@ class Preview(BaseHTTPRequestHandler):
                 return self.json_reply(mock.shows if route == "/soap/" else mock.shows[:5])
             if route == "/movies/":
                 return self.json_reply(mock.movies)
+            if route == "/episodes/new/my/":
+                return self.json_reply(mock.releases)
             match = re.fullmatch(r"/episodes/(\d+)/", route)
             if match:
                 detail = mock.episodes.get(int(match[1]))

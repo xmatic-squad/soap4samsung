@@ -22,8 +22,12 @@
     this.draft = '';
   }
 
-  SoapKeyboard.prototype.open = function (query, opener, enterDown) {
+  SoapKeyboard.prototype.open = function (query, opener, enterDown, editor) {
     if (this.active) return;
+    this.editor = editor || null;
+    document.getElementById('keyboard-title').textContent = editor ? editor.title : 'Поиск по названию и году';
+    document.getElementById('keyboard-hint').textContent = 'Стрелки — выбор · OK — ввести · ' +
+      (editor ? 'Сохранить' : 'Найти') + ' — применить · Назад — отменить';
     this.active = true;
     this.opener = opener;
     this.draft = String(query || '').slice(0, MAX_LENGTH);
@@ -44,7 +48,12 @@
     this.dialog.hidden = true;
     document.getElementById('app-shell').removeAttribute('aria-hidden');
     if (restoreFocus !== false && this.opener) this.opener.focus();
-    if (apply) this.onApply(this.draft);
+    var editor = this.editor;
+    this.editor = null;
+    if (editor) {
+      if (apply) editor.apply(this.draft.trim());
+      else if (editor.cancel && restoreFocus !== false) editor.cancel();
+    } else if (apply) this.onApply(this.draft);
   };
 
   SoapKeyboard.prototype.updateDisplay = function () {
@@ -59,7 +68,7 @@
     var self = this;
     var previous = this.suggestionKeys.indexOf(document.activeElement);
     while (this.suggestions.firstChild) this.suggestions.removeChild(this.suggestions.firstChild);
-    this.suggestionKeys = this.suggest(this.draft).map(function (choice) {
+    this.suggestionKeys = (this.editor ? [] : this.suggest(this.draft)).map(function (choice) {
       var key = document.createElement('button');
       key.type = 'button';
       key.textContent = choice.label;
@@ -126,7 +135,7 @@
       { label: 'Пробел', action: 'space' },
       { label: '⌫', action: 'delete' },
       { label: 'Очистить', action: 'clear' },
-      { label: 'Найти', action: 'apply' },
+      { label: this.editor ? 'Сохранить' : 'Найти', action: 'apply' },
       { label: 'Отмена', action: 'cancel' }
     ], true);
   };

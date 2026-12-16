@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # Deliberately package only public application assets. New assets must be added
 # here explicitly; ignored files and a developer's local config cannot leak in.
 PUBLIC_FILES = (
+    "appearance.js", "home.js", "folders.js", "channels.js", "rewatch.js", "channels-view.js", "playback.js",
+    "home.css", "channels.css", "playback.css", "appearance.css",
     "api.js", "catalog.js", "config.xml", "icon.png", "icon.svg", "index.html", "main.js",
     "holiday.js", "holiday-catalog.js", "winter.svg", "network.js", "diagnostics.js", "player.js", "keyboard.js", "store.js", "styles.css",
 )

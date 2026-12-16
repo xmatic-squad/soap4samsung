@@ -377,7 +377,7 @@ test("unready stops and prepare timeouts have null snapshots and no progress", f
       else if (mode === "timeout") h.tick(45000);
       else if (html5) h.video.onerror(); else h.prepares[0].failure();
       assert.deepEqual(h.stopSnapshots, [null]);
-      assert.deepEqual(h.stopReasons, [undefined]);
+      assert.deepEqual(h.stopReasons, [mode === "timeout" ? "network" : undefined]);
       assert.equal(h.progress.length, 0);
     });
   });
@@ -1000,4 +1000,108 @@ test("a time event at the seek destination cannot combine with time played befor
     h.player.stop(true);
     assert.equal(h.stopSnapshots[h.stopSnapshots.length - 1].playedSinceSeekMs, 0);
   });
+});
+
+test("Info counts stalls once, omits preparation and seeks, and keeps decoder data separate from HLS", function () {
+  var h = harness();
+  var signals = [];
+  h.player.options.onStall = function (n) { signals.push(n); };
+  h.av.streamInfo = [{type: "VIDEO", extra_info: {Width: 1920, Height: 804, BitRate: 7234000}}];
+  h.player.start({stream: "https://example.invalid/fixture", requestedAt: -250, hlsBitrate: 8000000}, "film");
+  h.av.listener.onbufferingstart();
+  h.tick(750);
+  h.prepared();
+  h.time(5000);
+  h.av.listener.onbufferingstart();
+  h.av.listener.onbufferingprogress(10);
+  h.tick(1500);
+  h.av.listener.onbufferingprogress(45);
+  assert.equal(h.player.metrics().waitMs, 1500);
+  h.av.listener.onbufferingcomplete();
+  h.player.seek(10000);
+  h.tick(250);
+  h.av.listener.onbufferingstart();
+  h.sought(0);
+  h.av.listener.onbufferingprogress(60);
+  h.av.listener.onbufferingcomplete();
+  h.player.setPaused(true);
+  h.av.listener.onbufferingstart();
+  h.av.listener.onbufferingcomplete();
+  h.player.setPaused(false);
+  h.av.listener.onbufferingstart();
+  h.tick(300);
+  h.av.listener.onbufferingcomplete();
+  assert.deepEqual(signals, [1, 2]);
+  assert.deepEqual(Object.assign({}, h.player.metrics()), {
+    startupMs: 1000, stalls: 2, waitMs: 1800, resolution: "1920×804", bitrate: 7234000, bandwidth: 8000000
+  });
+  for (var t = 0; t <= 64; t++) h.time(20000 + t * 1000);
+  h.av.listener.onbufferingstart();
+  assert.deepEqual(signals, [1, 2, 1]);
+  h.start();
+  assert.equal(h.player.metrics().stalls, 0);
+  assert.equal(h.player.metrics().bitrate, 0);
+});
+
+test("sleep and network stops use the position before an unconfirmed seek, and defer AVPlay shutdown", function () {
+  ["sleep", "network"].forEach(function (reason) {
+    var h = harness();
+    h.start();
+    h.prepared();
+    h.time(40000);
+    h.player.seek(15000);
+    h.tick(250);
+    var old = h.av.listener;
+    h.time(55000);
+    if (reason === "network") old.onerror("PLAYER_ERROR_CONNECTION_FAILED");
+    else h.player.stop(true, "sleep", "sleep");
+    assert.deepEqual(h.stopReasons, [reason]);
+    assertSnapshot(h.stopSnapshots[0], 40000, 0);
+    assert.equal(h.count("close"), 0);
+    old.onstreamcompleted();
+    h.sought(0);
+    assert.equal(h.count("close"), 1);
+    assert.equal(h.stops.length, 1);
+  });
+});
+
+test("quality reload restores the paused state after the initial seek", function () {
+  [false, true].forEach(function (html5) {
+    var h = harness(html5);
+    h.player.start({stream: "https://example.invalid/fixture", start_from: 40, paused: true}, "new");
+    h.prepared();
+    if (html5) h.video.onseeked();
+    else h.sought(0);
+    assert.equal(h.state(), "PAUSED");
+    assert.equal(h.player.paused, true);
+    assert.equal(h.player.snapshot().positionMs, 40000);
+  });
+});
+
+test("HLS reload preserves pause and records the segment boundary instead of the native seek hint", function () {
+  var h = harness();
+  h.player.start({stream: "https://example.invalid/master.m3u8", start_from: 19, paused: true,
+    hlsBitrate: 8000000, hlsRestart: {seekMs: 14428, positionMs: 18429}}, "movie");
+  h.prepared();
+  assert.equal(h.seeks[0].target, 14428);
+  h.sought(0);
+  assert.equal(h.player.paused, true);
+  assert.equal(h.player.snapshot().positionMs, 18429);
+});
+
+test("paused movie reload reads the native segment landing only after seek completion", function () {
+  var h = harness();
+  var reads = 0;
+  h.av.getCurrentTime = function () { reads++; return 125119; };
+  h.start(); h.prepared(); h.player.setPaused(true);
+  h.player.seek(120000);
+  assert.equal(h.player.moviePosition(), null);
+  h.tick(300);
+  assert.equal(h.player.moviePosition(), null);
+  assert.equal(reads, 0);
+  h.sought(0);
+  assert.equal(h.player.moviePosition(), 125119);
+  assert.equal(reads, 1);
+  h.player.stop(false);
+  assert.equal(h.player.moviePosition(), null);
 });

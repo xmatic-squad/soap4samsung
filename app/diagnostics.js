@@ -16,6 +16,88 @@
     var view = null;
     var timer;
     var videoServer = '';
+    var probe = null;
+    var HISTORY = 'speed-history';
+    function safeRows(rows) {
+      return (Array.isArray(rows) ? rows : []).slice(0, 4).filter(function (row) {
+        return row && typeof row.server === 'string' && /^cdn-(?:[a-z]{1,2}\d|gb11)$/.test(row.server) &&
+          typeof row.mbps === 'number' && isFinite(row.mbps) && row.mbps >= 0;
+      }).map(function (row) {
+        var clean = {server: row.server, mbps: row.mbps};
+        if (!row.mbps) clean.failure = ['network', 'timeout'].indexOf(row.failure) >= 0 ? row.failure : 'response';
+        return clean;
+      });
+    }
+    function history() {
+      var records = ui.pref && ui.pref(HISTORY, []);
+      return (Array.isArray(records) ? records : []).slice(0, 10).filter(function (record) {
+        return record && typeof record.time === 'number' && record.time >= 0 && record.time <= Date.now();
+      }).map(function (record) { return {time: record.time, rows: safeRows(record.rows)}; });
+    }
+    function remember(rows) {
+      if (ui.putPref) ui.putPref(HISTORY, [{time: Date.now(), rows: safeRows(rows)}].concat(history().slice(0, 9)));
+    }
+    this.history = history;
+    this.clearHistory = function () {
+      if (!ui.putPref || !ui.putPref(HISTORY, [])) return false;
+      last = null;
+      clearTimeout(timer);
+      header();
+      drawResults();
+      return true;
+    };
+    this.server = function () { return videoServer; };
+    this.speedFor = function (server) {
+      var samples = history();
+      for (var i = 0; i < samples.length; i++) {
+        if (Date.now() - samples[i].time >= FRESH_MS) break;
+        var rows = samples[i].rows;
+        for (var j = 0; j < rows.length; j++) {
+          if (serverName(rows[j].server) === server && rows[j].mbps) return rows[j].mbps;
+        }
+      }
+      return 0;
+    };
+
+    // Independent GETs. In particular, never renew either login, change the
+    // website profile or submit the measurement as a side effect of Info.
+    this.probe = function (report) {
+      if (probe || running || ui.mock) return false;
+      var run = probe = {remaining: 3};
+      function result(key, message) {
+        if (probe !== run) return;
+        if (!--run.remaining) probe = null;
+        report(key, message, !probe);
+      }
+      function check(key, request) {
+        request.then(function () { result(key, 'Доступен'); }, function (error) {
+          var code = error && error.code;
+          result(key, code === 'AUTH_REQUIRED' || code === 'SITE_AUTH_REQUIRED' ? 'Нужен вход' :
+            code === 'PROFILE_ERROR' ? 'Выберите профиль' : code === 'TIMEOUT' ? 'Время ожидания истекло' :
+              code === 'INVALID_RESPONSE' ? 'Неизвестный ответ' : 'Нет связи');
+        });
+      }
+      check('api', ui.api.checkAuth());
+      check('site', ui.api.checkWebsite());
+      run.job = root.SoapNetwork.measure(BASE, function (index, percent) {
+        if (probe === run) report('cdn', serverName(BASE[index]) + ' · ' +
+          (index + 1) + ' из ' + BASE.length + ' · ' + percent + ' %', false);
+      });
+      run.job.promise.then(function (rows) {
+        if (probe !== run) return;
+        remember(rows);
+        result('cdn', rows.filter(function (row) { return row.mbps > 0; }).length + ' из ' + rows.length + ' доступны');
+      }, function () { result('cdn', 'Нет связи'); });
+      return true;
+    };
+    function cancelProbe() {
+      if (!probe) return false;
+      var old = probe;
+      probe = null;
+      old.job.cancel();
+      return true;
+    }
+    this.cancelProbe = cancelProbe;
 
     function header() {
       var element = ui.el('network-status');
@@ -71,6 +153,7 @@
       }
     }
     function cancel() {
+      if (cancelProbe()) return true;
       if (!running) return false;
       var run = running;
       running = null;
@@ -132,6 +215,7 @@
           var best = null;
           rows.forEach(function (row) { if (row.mbps > 0 && (!best || row.mbps > best.mbps)) best = row; });
           last = {rows: rows, best: best, time: Date.now(), submit: plan.submit};
+          remember(rows);
           if (best) connected = true;
           clearTimeout(timer);
           timer = setTimeout(function () {

@@ -10,7 +10,7 @@
   var PREFIX = "soap4samsung.local.";
   var BUDGET = 1024 * 1024;
   var TEXT_FIELDS = ["title", "title_ru", "title_original", "soap", "soap_ru"];
-  var NUMBER_FIELDS = ["year", "imdb_rating", "kinopoisk_rating", "soap_rating", "unwatched", "watching", "runtime", "likes"];
+  var NUMBER_FIELDS = ["year", "imdb_rating", "kinopoisk_rating", "soap_rating", "unwatched", "watching", "runtime", "episode_runtime", "likes"];
 
   function object(value) { return value && typeof value === "object" && !Array.isArray(value); }
   function numeric(value) {
@@ -560,9 +560,29 @@
     var parts = name.split(":");
     return {season: Number(parts[0]), episode: Number(parts[1]), positionMs: saved.positionMs, durationMs: saved.durationMs};
   };
+  // Keep optional, per-profile features outside the quota/eviction pool for
+  // watch records. A failed write must never remove history to make room.
+  var PREFS = PREFIX + "options.";
+  SoapStore.prototype.preference = function (key, fallback) {
+    try {
+      var value = JSON.parse(this.storage.getItem(this.namespace + PREFS + key));
+      return value === null || value === undefined ? fallback : value;
+    } catch (ignore) { return fallback; }
+  };
+  SoapStore.prototype.savePreference = function (key, value) {
+    try {
+      if (value === undefined || value === null) this.storage.removeItem(this.namespace + PREFS + key);
+      else this.storage.setItem(this.namespace + PREFS + key, JSON.stringify(value));
+      return true;
+    } catch (error) { this._error(error); return false; }
+  };
   SoapStore.prototype.reset = function () {
     try {
       var self = this;
+      for (var i = this.storage.length - 1; i >= 0; i--) {
+        var option = this.storage.key(i);
+        if (option && option.indexOf(this.namespace + PREFS) === 0) this.storage.removeItem(option);
+      }
       this._keys().forEach(function (key) { self.storage.removeItem(self.namespace + key); delete self._cache[key]; });
       this._cache = Object.create(null);
       return true;

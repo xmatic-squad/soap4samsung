@@ -2,8 +2,9 @@
 
 [Общий план в GitHub](https://github.com/xmatic-squad/soap4samsung/issues/3) · [Прогресс по версиям](https://github.com/xmatic-squad/soap4samsung/milestones) · [История выпусков](CHANGELOG.md)
 
-После [1.0.0](https://github.com/xmatic-squad/soap4samsung/releases/tag/v1.0.0) первый приоритет — быстро включить
-любимый сериал, продолжить начатое или запустить свой телеканал с пульта.
+В [1.1.0](https://github.com/xmatic-squad/soap4samsung/releases/tag/v1.1.0)
+объединили 21 задачу из двух этапов. Отдельного релиза [1.2.0](https://github.com/xmatic-squad/soap4samsung/milestone/2) по этому плану
+не будет. Резервные копии, синхронизацию и управление с телефона отложили.
 Сохраняем квадратные обложки, компактную сетку, работу на Tizen 5.5
 и просмотр без компьютера. Интерфейс остаётся без внешних JS-библиотек.
 
@@ -16,9 +17,9 @@
 - [research](https://github.com/xmatic-squad/soap4samsung/issues?q=is%3Aissue+is%3Aopen+label%3Aresearch) — проверка возможностей с решением о дальнейшей разработке.
 - [candidate](https://github.com/xmatic-squad/soap4samsung/issues?q=is%3Aissue+is%3Aopen+label%3Acandidate) — реализация при положительном результате исследования.
 
-## [1.1.0 · Ежедневный просмотр](https://github.com/xmatic-squad/soap4samsung/milestone/1)
+## [1.1.0 · Ежедневный просмотр и стабильность](https://github.com/xmatic-squad/soap4samsung/milestone/1)
 
-Параллельно можно разработать [очередь каналов](https://github.com/xmatic-squad/soap4samsung/issues/4), [отдельную историю пересмотра](https://github.com/xmatic-squad/soap4samsung/issues/5) и [таймер сна](https://github.com/xmatic-squad/soap4samsung/issues/6).
+### Главная, каналы и пульт
 
 | Сценарий | Задачи |
 | --- | --- |
@@ -28,11 +29,10 @@
 | Смотреть несколько серий подряд | [#6 Таймер сна](https://github.com/xmatic-squad/soap4samsung/issues/6) · [#9 Обратный отсчёт и отмена автоперехода](https://github.com/xmatic-squad/soap4samsung/issues/9) · [#10 Выбор серии в плеере](https://github.com/xmatic-squad/soap4samsung/issues/10) |
 | Управлять с дивана | [#11 Быстрые команды пульта](https://github.com/xmatic-squad/soap4samsung/issues/11) · [#14 Обложки в 5, 6 или 7 колонок](https://github.com/xmatic-squad/soap4samsung/issues/14) · [#15 Фокус, загрузка и метки новых серий](https://github.com/xmatic-squad/soap4samsung/issues/15) |
 
-Как и в разделе «Новый год» из 1.0.0, просмотр каналов
-не будет менять обычные отметки и позиции. Для пересмотра можно будет завести
-отдельный цикл, сохранив предыдущую историю.
+Каналы и «Новый год» оставляют обычные отметки и позиции без изменений.
+У каждого пересмотра своя история.
 
-## [1.2.0 · Коллекции и стабильность](https://github.com/xmatic-squad/soap4samsung/milestone/2)
+### Коллекции и плеер
 
 | Сценарий | Задачи |
 | --- | --- |
@@ -42,8 +42,8 @@
 | Быстрее перейти к серии | [#22 Пропуск заставки и пересказа по интервалам сезона](https://github.com/xmatic-squad/soap4samsung/issues/22) |
 | Настроить внешний вид | [#23 Ночная тема и сезонные акценты](https://github.com/xmatic-squad/soap4samsung/issues/23) · [#24 Аватары профилей](https://github.com/xmatic-squad/soap4samsung/issues/24) |
 
-При обрыве связи плеер сможет один раз повторить запуск автоматически.
-Для перехода на более низкое качество потребуется подтверждение с пульта.
+При обрыве связи плеер один раз повторяет запуск автоматически.
+Для перехода на более низкое качество требуется подтверждение с пульта.
 
 ## [1.3.0 · Перенос данных и телефон](https://github.com/xmatic-squad/soap4samsung/milestone/3)
 

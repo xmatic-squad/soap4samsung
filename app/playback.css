@@ -1,0 +1,55 @@
+/* Playback sheets are siblings of the transparent AVPlay surface. Keep their
+   layout independent of the catalog, including the gap before the next episode. */
+.pb-layer {
+  position: fixed; z-index: 45; top: 0; right: 0; bottom: 0; left: 0;
+  display: flex; justify-content: flex-end; align-items: center;
+  background: linear-gradient(90deg, rgba(6,10,16,.08), rgba(6,10,16,.34) 50%, rgba(6,10,16,.8));
+}
+.pb-panel {
+  background: #101923; color: var(--text); width: 740px; margin-right: 72px;
+  padding: 38px 42px; border: 2px solid #394957; border-radius: 24px;
+  box-shadow: 0 16px 70px rgba(0,0,0,.4);
+}
+.pb-panel.pb-wide { width: 850px; }
+.pb-eyebrow { color: var(--accent); font-size: 19px; font-weight: 700; letter-spacing: 1.4px; margin-bottom: 12px; }
+.pb-panel h2 {
+  font-size: 34px; line-height: 1.2; overflow: hidden; max-height: 82px;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.pb-note { color: #d3deeb; font-size: 23px; line-height: 1.4; white-space: pre-line; max-height: 98px; overflow: hidden; }
+.pb-note:not(:empty) { margin-top: 16px; }
+.pb-data { margin-top: 18px; }
+.pb-line {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 11px 0; color: var(--muted); font-size: 23px; border-bottom: 1px solid var(--line);
+}
+.pb-line span:last-child { color: var(--text); white-space: pre; font-weight: 700; }
+.pb-wide .pb-line span:last-child { font-size: 20px; white-space: pre-wrap; text-align: right; max-width: 76%; }
+.pb-list { margin-top: 26px; }
+.pb-item {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 100%; text-align: left; height: 66px; padding: 0 18px; color: var(--text);
+  background: #223141; font-size: 25px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pb-item + .pb-item { margin-top: 14px; }
+.pb-item[aria-disabled=true] { color: #a7b3bf; }
+.pb-item.pb-current { background: var(--selected); color: var(--accent); }
+.pb-item:focus { background: var(--accent); color: #10261e; box-shadow: 0 0 0 3px #101923, 0 0 0 6px var(--accent); }
+.pb-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pb-value { flex: 0 0 auto; font-size: 21px; margin-left: 12px; }
+.player-view:focus { outline: none; }
+.pb-hint { margin-top: 24px; color: var(--muted); font-size: 20px; white-space: pre; }
+.pb-sleep { position: fixed; top: 55px; right: 72px; border-radius: 12px; color: var(--accent); padding: 12px 20px; background: rgba(6,14,22,.86); }
+.pb-skip {
+  position: fixed; z-index: 25; right: 72px; bottom: 246px; background: #f3fbff;
+  color: #101724; font-size: 24px; font-weight: bold; box-shadow: 0 8px 36px rgba(0,0,0,.55);
+}
+@media (max-height: 900px) {
+  .pb-panel { transform: scale(.78); transform-origin: right center; }
+}
+@media (max-height: 760px) {
+  .pb-panel { transform: scale(.68); }
+}
+body.night .pb-panel { background: #17171b; border-color: #514840; }
+body.night .pb-item:not(:focus) { background: #2a2523; }
+body.night .pb-note { color: #cec3b7; }

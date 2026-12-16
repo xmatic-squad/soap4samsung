@@ -66,6 +66,39 @@
     if (!this.active) return;
     element('player-buffering').hidden = !active;
     element('player-status').textContent = message || 'Загрузка видео…';
+    var stats = this.stats;
+    if (!active) {
+      this._endBuffer();
+      this.buffering = false;
+      return;
+    }
+    // A native start can be followed by dozens of progress events. Initial
+    // buffering and seek preparation aren't playback stalls.
+    if (this.buffering) return;
+    this.buffering = true;
+    if (!this.ready || this.paused || this.pendingSeek || this.seekBusy || this.seekTarget !== null || this.video.seeking) return;
+    stats.waitAt = Date.now();
+    stats.count++;
+    stats.recent = stats.recent.slice(-1).filter(function (time) { return stats.playMs - time <= 60000; });
+    stats.recent.push(stats.playMs);
+    if (this.options.onStall) this.options.onStall(stats.recent.length);
+  };
+
+  SoapPlayer.prototype._endBuffer = function () {
+    var stats = this.stats;
+    if (!stats || stats.waitAt === null) return;
+    stats.waitMs += Math.max(0, Date.now() - stats.waitAt);
+    stats.waitAt = null;
+  };
+
+  SoapPlayer.prototype.metrics = function () {
+    var stats = this.stats;
+    if (!stats) return null;
+    return {
+      startupMs: stats.startupMs, stalls: stats.count,
+      waitMs: stats.waitMs + (stats.waitAt === null ? 0 : Math.max(0, Date.now() - stats.waitAt)),
+      resolution: stats.resolution, bitrate: stats.bitrate, bandwidth: stats.bandwidth
+    };
   };
 
   SoapPlayer.prototype._time = function (current) {
@@ -87,15 +120,30 @@
     };
   };
 
+  SoapPlayer.prototype.moviePosition = function () {
+    // When paused, a completed HLS seek can leave the UI at the requested
+    // timestamp until play resumes. Read the decoder only outside seekTo.
+    if (!this.av || !this.active || !this.ready || this.pendingSeek || this.seekBusy || this.seekTarget !== null) return null;
+    try {
+      var value = this.av.getCurrentTime();
+      if (typeof value === 'number' && isFinite(value) && value >= 0 && value <= this.duration) return value;
+    } catch (ignore) { /* Keep the last confirmed player position. */ }
+    return null;
+  };
+
   SoapPlayer.prototype._playbackTime = function (current) {
     var time = Number(current);
     if (!isFinite(time) || time < 0) return;
     var playing = this.ready && !this.paused && !this.pendingSeek && !this.seekBusy && this.seekTarget === null &&
       (this.av || !this.video.seeking);
     var delta = this.lastPlaybackTime === null ? 0 : time - this.lastPlaybackTime;
-    if (playing && delta > 0 && delta <= 5000) this.playedSinceSeekMs += delta;
+    if (playing && delta > 0 && delta <= 5000) {
+      this.playedSinceSeekMs += delta;
+      this.stats.playMs += delta;
+    }
     this.lastPlaybackTime = playing ? time : null;
     this._time(time);
+    if (this.ready && this.options.onTime) this.options.onTime(time);
   };
 
   SoapPlayer.prototype._seeked = function (target) {
@@ -131,6 +179,8 @@
           if (!info) continue;
           width = Number(info.Width || info.width);
           height = Number(info.Height || info.height);
+          var bitrate = Number(info.BitRate || info.Bitrate || info.bitRate || info.bitrate);
+          if (isFinite(bitrate) && bitrate > 0) this.stats.bitrate = bitrate;
           break;
         }
       } else {
@@ -146,6 +196,7 @@
         width >= 1280 || height >= 720 ? '720p' : 'SD';
       element('player-label').textContent = 'РУССКАЯ ОЗВУЧКА · ' + quality + ' · ' + width + '×' + height;
       this.qualityKnown = true;
+      this.stats.resolution = width + '×' + height;
     } catch (ignored) { /* Decoder metadata can arrive after the first playback callback. */ }
   };
 
@@ -209,12 +260,19 @@
   SoapPlayer.prototype.start = function (playback, title) {
     this.stop(false);
     this.qualityKnown = false;
+    this.buffering = false;
+    this.stats = {start: playback && typeof playback.requestedAt === 'number' ? playback.requestedAt : Date.now(),
+      startupMs: null, waitAt: null, waitMs: 0, count: 0, playMs: 0, recent: [],
+      resolution: '', bitrate: 0, bandwidth: Number(playback && playback.hlsBitrate) || 0};
     element('player-label').textContent = 'РУССКАЯ ОЗВУЧКА';
     var self = this;
     var generation = this.generation;
     var current = function () { return self.active && self.generation === generation; };
-    var fail = function () {
-      if (current()) self.stop(true, 'Не удалось воспроизвести видео. Попробуйте открыть его ещё раз.');
+    var fail = function (code) {
+      if (!current()) return;
+      var network = typeof code === 'string' && /(?:CONNECTION|NETWORK|TIMED?_?OUT|DISCONNECT)/i.test(code);
+      if (!self.av && self.video.error && self.video.error.code === 2) network = true;
+      self.stop(true, 'Не удалось воспроизвести видео. Попробуйте открыть его ещё раз.', network ? 'network' : undefined);
     };
     if (!playback || !/^https?:\/\//i.test(playback.stream || '')) {
       if (this.options.onStop) this.options.onStop('Сервис не вернул ссылку на видео.');
@@ -230,7 +288,7 @@
     if (this.options.onStart) this.options.onStart();
     this._screenSaver(false);
     this.prepareTimer = setTimeout(function () {
-      if (current() && !self.ready) self.stop(true, 'Видео слишком долго загружается. Проверьте сеть и попробуйте ещё раз.');
+      if (current() && !self.ready) self.stop(true, 'Видео слишком долго загружается. Проверьте сеть и попробуйте ещё раз.', 'network');
     }, 45000);
 
     if (this.av && this.pendingSeek) {
@@ -240,6 +298,8 @@
 
     var resumeAt = Math.max(0, Number(playback.start_from) || 0) * 1000;
     if (this.av) {
+      var restart = playback.hlsRestart;
+      if (restart) resumeAt = restart.seekMs;
       element('av-player').hidden = false;
       this.video.hidden = true;
       try {
@@ -279,17 +339,19 @@
               try {
                 self.av.play();
                 self.ready = true;
+                self.stats.startupMs = Math.max(0, Date.now() - self.stats.start);
                 self._buffering(false);
                 clearTimeout(self.prepareTimer);
                 self._preferRussianAudio();
                 try { self.av.setSilentSubtitle(true); } catch (ignored) { /* Already disabled before prepare. */ }
                 element('player-state').textContent = 'Воспроизведение';
                 self.showControls();
+                if (playback.paused) self.setPaused(true);
               } catch (error) { fail(); }
             };
             if (resumeAt > 0 && resumeAt < self.duration - 3000) self._seekAv(Math.floor(resumeAt), function () {
               if (!current()) return;
-              self._seeked(Math.floor(resumeAt));
+              self._seeked(restart ? restart.positionMs : Math.floor(resumeAt));
               play();
             }, play);
             else play();
@@ -314,12 +376,15 @@
       };
       this.video.onplaying = function () {
         if (!current()) return;
+        var first = !self.ready;
+        if (first) self.stats.startupMs = Math.max(0, Date.now() - self.stats.start);
         self.ready = true;
         self.paused = false;
         clearTimeout(self.prepareTimer);
         self._buffering(false);
         element('player-state').textContent = 'Воспроизведение';
         self.showControls();
+        if (first && playback.paused) self.setPaused(true);
       };
       this.video.onwaiting = function () { if (current()) self._buffering(true); };
       this.video.ontimeupdate = function () {
@@ -363,6 +428,7 @@
         }
       }
       this.paused = paused;
+      if (paused) this._endBuffer();
       this.lastPlaybackTime = null;
       this._screenSaver(paused);
       element('player-state').textContent = paused ? 'Пауза' : 'Воспроизведение';
@@ -373,6 +439,7 @@
 
   SoapPlayer.prototype.seek = function (delta) {
     if (!this.active || !this.ready || !this.duration) return;
+    this._endBuffer();
     var self = this;
     var generation = this.generation;
     var from = this.seekTarget === null ? this.currentTime : this.seekTarget;
@@ -387,6 +454,7 @@
       if (self.seekBusy) { self.seekTimer = setTimeout(applySeek, 150); return; }
       var target = self.seekTarget;
       self.seekBusy = true;
+      self.beforeSeek = self.currentTime;
       var done = function () {
         if (!self.active || self.generation !== generation) return;
         self.seekBusy = false;
@@ -469,7 +537,10 @@
 
   SoapPlayer.prototype.stop = function (notify, message, reason) {
     this.resetHold();
+    this._endBuffer();
     var snapshot = this.snapshot();
+    if (snapshot && this.seekBusy && (reason === 'network' || reason === 'sleep')) snapshot.positionMs = this.beforeSeek;
+    this.wasPaused = this.pendingPause === null ? this.paused : this.pendingPause;
     if (snapshot) snapshot.ended = reason === 'ended';
     var wasActive = this.active;
     this.generation++;

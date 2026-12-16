@@ -285,7 +285,7 @@ test("movies use their own IDs, fresh authenticated website pages and credential
   ]);
   var api = new SoapApi({token: "fixture-token", siteBaseUrl: "/site"});
   assert.deepEqual(await api.getMovies(), movies);
-  assert.deepEqual(await api.getMoviePlayback("298"), {ok: 1, stream: firstStream.replace("master.m3u8", "master-f5-v1-f1-a1.m3u8"), start_from: 0, title: "Фильм (2025)", audioLanguage: "ru", hlsBitrate: 8000000});
+  assert.deepEqual(await api.getMoviePlayback("298"), {ok: 1, stream: firstStream.replace("master.m3u8", "master-f5-v1-f1-a1.m3u8"), start_from: 0, title: "Фильм (2025)", audioLanguage: "ru", hlsBitrate: 8000000, quality: 3, qualities: [3]});
   assert.equal((await api.getMoviePlayback(298)).stream, secondStream.replace("master.m3u8", "master-f5-v1-f1-a1.m3u8"), "Each play fetches a new signed address");
   assert.equal(global.movieFixtureExecuted, undefined, "Website HTML and JavaScript must never execute");
   assert.equal(requests[0].url, "https://api.soap4youand.me/v2/movies/");
@@ -950,4 +950,77 @@ test("speed check rejects negative acknowledgments and never returns raw respons
     });
   }
   assert.equal(requests.length, replies.length * 2);
+});
+
+test("choosing a movie quality revalidates the filtered master and never returns signed child URIs", async function (t) {
+  var page = moviePage(7, "https://cdn-test.soap4youand.me/hls/fixture/master.m3u8");
+  var master = russianManifest +
+    '#EXT-X-STREAM-INF:BANDWIDTH=21000000,RESOLUTION=3840x2080,CODECS="avc1.640033",AUDIO="audio0"\nindex-f7-v1.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=4100000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L120.B0",AUDIO="audio0"\nindex-f3-v1.m3u8\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=2100000,RESOLUTION=720x420,CODECS="avc1.64001f",AUDIO="original"\nindex-f4-v1.m3u8\n';
+  var requests = fakeTransport(t, [
+    {raw: page}, {raw: master}, {raw: russianManifest},
+    {raw: page}, {raw: master},
+    {raw: page}, {raw: master}, {raw: russianManifest.replace("1920x800", "1280x720")}
+  ]);
+  var api = new SoapApi({token: "fixture"});
+  for (var bad of ["3", true, null, {}, 5]) await assert.rejects(api.getMoviePlayback(7, 0, bad), {code: "BAD_INPUT"});
+  assert.equal(requests.length, 0);
+  var playback = await api.getMoviePlayback(7, 0, 3);
+  assert.deepEqual(playback.qualities, [4, 3]);
+  assert.equal(playback.quality, 3);
+  assert.equal(playback.hlsBitrate, 8000000);
+  assert.match(requests[2].url, /master-f5-v1-f1-a1\.m3u8$/);
+  await assert.rejects(api.getMoviePlayback(7, 0, 2), {code: "NO_COMPATIBLE_VIDEO"});
+  await assert.rejects(api.getMoviePlayback(7, 0, 3), {code: "NO_COMPATIBLE_VIDEO"});
+});
+
+test("series quality selection requires Russian track and playback identifiers", function () {
+  var source = [4, 2, 1].map(function (quality) { return {quality: quality, eid: quality, translate: 4, hash: "fixture"}; });
+  source.push({quality: 3, eid: 3, hash: "fixture", translate: 1}, {quality: 3, eid: 3, translate: 4});
+  assert.equal(SoapApi.chooseRussianFile(source), source[0]);
+  assert.equal(SoapApi.chooseRussianFile(source, 2), source[1]);
+  assert.equal(SoapApi.chooseRussianFile(source, 3), null);
+});
+
+test("checking site connectivity is read-only and distinguishes login and profile pages", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: speedPage("XX")}, {raw: '<div id="family"></div>'}, {raw: '<form action="/login/"></form>'}
+  ]);
+  var api = new SoapApi({token: "fixture"});
+  await api.checkWebsite();
+  await assert.rejects(api.checkWebsite(), {code: "PROFILE_ERROR"});
+  await assert.rejects(api.checkWebsite(), {code: "SITE_AUTH_REQUIRED"});
+  assert.equal(requests.length, 3);
+  requests.forEach(function (r) {
+    assert.equal(r.method, "GET");
+    assert.equal(r.headers["X-API-TOKEN"], undefined);
+    assert.equal(r.withCredentials, true);
+  });
+});
+
+test("HLS restarts seek into the preceding segment using only validated duration metadata", async function (t) {
+  var page = moviePage(7, "https://cdn-test.soap4youand.me/hls/fixture/master.m3u8");
+  var video = "#EXTM3U\r\n#EXTINF:10.427,\r\npart1\r\n#EXTINF:8.002,\r\npart2\r\n#EXTINF:9.19,\r\npart3\r\n#EXT-X-ENDLIST";
+  var cases = [
+    [500, {raw: video}, {seekMs: 0, positionMs: 0}],
+    [10420, {raw: video}, {seekMs: 5213, positionMs: 10427}],
+    [20123, {raw: video}, {seekMs: 14428, positionMs: 18429}],
+    [20123, {raw: video.replace("8.002", "bad")}, undefined],
+    [20123, {event: "ontimeout"}, undefined]
+  ];
+  var requests = fakeTransport(t, cases.flatMap(function (entry) {
+    return [{raw: page}, {raw: russianManifest}, {raw: russianManifest}, entry[1]];
+  }));
+  var api = new SoapApi({token: "fixture"});
+  for (var entry of cases) {
+    var status = await api.getMoviePlayback(7, 0, 3, entry[0]);
+    assert.deepEqual(status.hlsRestart, entry[2]);
+    assert.match(status.stream, /master-f5-v1-f1-a1\.m3u8$/);
+    var meta = requests[requests.length - 1];
+    assert.match(meta.url, /index-f5-v1\.m3u8$/);
+    assert.equal(meta.withCredentials, false);
+    assert.equal(meta.headers["X-API-TOKEN"], undefined);
+    assert.equal(meta.timeout, 3500);
+  }
 });

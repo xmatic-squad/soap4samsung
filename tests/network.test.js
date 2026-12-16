@@ -51,7 +51,7 @@ function transport(t) {
   return state;
 }
 
-function failed(server) { return {server: server, mbps: 0, metric: "0"}; }
+function failed(server) { return {server: server, mbps: 0, metric: "0", failure: "response"}; }
 
 test("downloads one binary sample at a time without credentials and separates Mbps from the site score", async function (t) {
   var state = transport(t);
@@ -129,7 +129,10 @@ test("recognizes the special GB1 host and continues after send, network and time
   state.requests[2].ontimeout();
   assert.match(state.requests[3].url, /^https:\/\/cdn-gb11\.soap4youand\.me\//);
   state.requests[3].load(1000, 200, SAMPLE);
-  assert.deepEqual(await check.promise, SERVERS.map(failed).concat({
+  var expected = SERVERS.map(failed);
+  expected[0].failure = expected[1].failure = "network";
+  expected[2].failure = "timeout";
+  assert.deepEqual(await check.promise, expected.concat({
     server: "cdn-gb11", mbps: SAMPLE.byteLength * 8 / 1000 / 1000, metric: "105.68"
   }));
 });
@@ -154,7 +157,9 @@ test("oversized transfers stop early without cancelling subsequent checks", asyn
   state.requests[0].onprogress({lengthComputable: true, total: 11000001, loaded: 1});
   state.requests[1].onprogress({lengthComputable: false, loaded: 11000001});
   state.requests[2].onabort();
-  assert.deepEqual(await check.promise, SERVERS.map(failed));
+  var expected = SERVERS.map(failed);
+  expected[2].failure = "network";
+  assert.deepEqual(await check.promise, expected);
   assert.deepEqual(state.requests.map(function (request) { return request.aborts; }), [1, 1, 0]);
 });
 

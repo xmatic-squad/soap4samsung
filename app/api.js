@@ -80,13 +80,13 @@
     return result;
   }
 
-  function chooseRussianFile(files) {
+  function chooseRussianFile(files, desired) {
     if (!Array.isArray(files)) return null;
     var preferred = null;
     files.forEach(function (file) {
       if (!file || Number(file.translate) !== 4 || !file.eid || !file.hash) return;
       var quality = Number(file.quality);
-      if (quality >= 1 && quality <= 4 && Math.floor(quality) === quality) {
+      if (quality >= 1 && quality <= 4 && Math.floor(quality) === quality && (!desired || quality === desired)) {
         if (!preferred || quality > Number(preferred.quality)) preferred = file;
       }
     });
@@ -192,11 +192,21 @@
     return {variants: variants, audio: audio, streamCount: streamCount, subtitleCount: subtitleCount};
   }
 
-  function selectMovieVariant(parsed) {
+  function movieQuality(variant) {
+    return variant.width >= 3840 || variant.height >= 2160 ? 4 :
+      variant.width >= 1920 || variant.height >= 1080 ? 3 :
+      variant.width >= 1280 || variant.height >= 720 ? 2 : 1;
+  }
+
+  function selectMovieVariant(parsed, desired) {
     var variants = parsed.variants;
     if (!variants.length) throw apiError("NO_COMPATIBLE_VIDEO", "Для этого фильма пока нет подходящего видео.");
     var russianVariants = variants.filter(function (variant) { return variant.russian; });
     if (!russianVariants.length) throw apiError("NO_RUSSIAN_AUDIO", "Русская озвучка этого фильма недоступна.");
+    if (desired) {
+      russianVariants = russianVariants.filter(function (variant) { return movieQuality(variant) === desired; });
+      if (!russianVariants.length) throw apiError("NO_COMPATIBLE_VIDEO", "Выбранное качество больше недоступно.");
+    }
     russianVariants.sort(function (left, right) {
       // Prefer the largest AVC picture through 4K, then the highest bitrate.
       return right.pixels - left.pixels || right.bandwidth - left.bandwidth;
@@ -278,7 +288,7 @@
       try {
         xhr = new root.XMLHttpRequest();
         xhr.open(method, transport.url || (transport.site ? self.siteBaseUrl : self.baseUrl) + path, true);
-        xhr.timeout = self.timeout;
+        xhr.timeout = transport.timeout || self.timeout;
         // Soap4me requires its session cookie in addition to X-API-TOKEN.
         xhr.withCredentials = !transport.public;
         xhr.setRequestHeader("Accept", transport.site || transport.raw ? "*/*" : "application/json");
@@ -525,6 +535,14 @@
     return {token: header[2], servers: servers};
   }
 
+  // Read-only availability check. Do not select a profile or create a submission.
+  SoapApi.prototype.checkWebsite = function () {
+    return this._request("GET", "/speedtest/", null, false, {site: true}).then(function (html) {
+      if (/<div\b[^>]*\sid\s*=\s*["']family["']/i.test(html)) throw profileError();
+      speedTestPage(html);
+    });
+  };
+
   SoapApi.prototype.getSpeedTest = function (profileId) {
     var self = this;
     var generation = ++self.speedGeneration;
@@ -610,18 +628,63 @@
       return {ids: ids, next: hasMore ? next : null};
     });
   };
-  SoapApi.prototype.getMoviePlayback = function (mid, profileId) {
+  // On the target AVPlay firmware, HLS seekTo rounds UP to a segment
+  // boundary. Passing the same decoder timestamp repeatedly can skip a whole
+  // segment per quality switch. Aim inside the preceding segment so playback
+  // lands at the start of the segment containing the confirmed position.
+  function movieRestartPoint(playlist, positionMs) {
+    if (!/^#EXTM3U/.test(playlist) || !/#EXT-X-ENDLIST/.test(playlist) ||
+        /#EXT-X-DISCONTINUITY/.test(playlist)) return null;
+    var lines = playlist.split(/\r?\n/);
+    var start = 0;
+    var previous = 0;
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].indexOf("#EXTINF:") !== 0) continue;
+      var seconds = Number(lines[i].slice(8).split(",")[0]);
+      if (!isFinite(seconds) || seconds <= 0 || seconds > 60) return null;
+      var end = start + seconds * 1000;
+      // The decoder may report a frame just before the nominal boundary.
+      if (end > positionMs + 100) {
+        return {seekMs: Math.floor((previous + start) / 2), positionMs: Math.round(start)};
+      }
+      previous = start;
+      start = end;
+    }
+    return null;
+  }
+
+  SoapApi.prototype.getMoviePlayback = function (mid, profileId, quality, positionMs) {
     if (!validNumber(mid, false)) return Promise.reject(apiError("BAD_INPUT", "Не выбран фильм."));
+    if (quality !== undefined && [1, 2, 3, 4].indexOf(quality) < 0) {
+      return Promise.reject(apiError("BAD_INPUT", "Неизвестное качество видео."));
+    }
     var self = this;
     return movieWebsite(this, "/movies/" + String(mid) + "/", profileId).then(function (html) {
       var playback = parseMoviePlayer(html, String(mid));
       return self._request("GET", "", null, true, {url: playback.stream, raw: true, public: true}).then(function (manifest) {
-        var selected = selectMovieVariant(parseMovieManifest(manifest));
+        var parsed = parseMovieManifest(manifest);
+        var selected = selectMovieVariant(parsed, quality);
         var filtered = filteredMovieMaster(selected, playback.stream);
+        playback.quality = movieQuality(selected);
+        playback.qualities = [4, 3, 2, 1].filter(function (level) {
+          return parsed.variants.some(function (item) {
+            if (!item.russian || movieQuality(item) !== level) return false;
+            try { return !!filteredMovieMaster(item, playback.stream); } catch (ignore) { return false; }
+          });
+        });
         return self._request("GET", "", null, true, {url: filtered, raw: true, public: true}).then(function (filteredManifest) {
-          playback.hlsBitrate = validateFilteredMovie(filteredManifest, selected, filtered).bandwidth;
+          var verified = validateFilteredMovie(filteredManifest, selected, filtered);
+          playback.hlsBitrate = verified.bandwidth;
           playback.stream = filtered;
-          return playback;
+          if (!(positionMs > 0) || !isFinite(positionMs)) return playback;
+          // Duration metadata only. Never hand a child playlist to AVPlay.
+          var child = movieChildUrl(verified.uri, filtered, "v");
+          return self._request("GET", "", null, true, {url: child.url.href, raw: true, public: true, timeout: 3500})
+            .then(function (playlist) {
+              var point = movieRestartPoint(playlist, positionMs);
+              if (point) playback.hlsRestart = point;
+              return playback;
+            }, function () { return playback; });
         });
       });
     });

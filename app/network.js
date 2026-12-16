@@ -64,7 +64,7 @@
         var server = nodes[index];
         var xhr = null;
         var started, lastUpdate, percent = 0;
-        function finish(bytes, abort) {
+        function finish(bytes, abort, reason) {
           if (stopped || active !== xhr) return;
           active = null;
           if (abort) abortRequest(xhr);
@@ -75,7 +75,7 @@
           if (bytes >= MIN_BYTES && bytes <= MAX_BYTES && isFinite(h) && h > 0) {
             result.mbps = bytes * 8 / elapsed / 1000;
             result.metric = (Math.round(bytes / h / 1000) / 100).toFixed(2);
-          }
+          } else result.failure = reason || "response";
           results.push(result);
           progress(index, 100);
           next();
@@ -105,10 +105,11 @@
             if (stopped || active !== xhr) return;
             finish(xhr.status >= 200 && xhr.status < 300 && xhr.response instanceof ArrayBuffer ? xhr.response.byteLength : 0);
           };
-          xhr.onerror = xhr.onabort = xhr.ontimeout = function () { finish(0); };
+          xhr.onerror = xhr.onabort = function () { finish(0, false, "network"); };
+          xhr.ontimeout = function () { finish(0, false, "timeout"); };
           started = lastUpdate = now();
           xhr.send();
-        } catch (ignored) { finish(0); }
+        } catch (ignored) { finish(0, false, "network"); }
       }
       next();
     });

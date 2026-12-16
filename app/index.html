@@ -6,6 +6,10 @@
   <meta name="referrer" content="no-referrer">
   <title>Soap4Samsung</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="home.css">
+  <link rel="stylesheet" href="channels.css">
+  <link rel="stylesheet" href="playback.css">
+  <link rel="stylesheet" href="appearance.css">
   <script src="$WEBAPIS/webapis/webapis.js"></script>
 </head>
 <body>
@@ -13,6 +17,9 @@
     <header class="header">
       <div class="brand" aria-label="Soap4TV">soap<svg viewBox="0 0 42 46" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M22 1H30Q34 1 34 5V26H38A4 4 0 0 1 38 34H34V41A4.5 4.5 0 0 1 25 41V34H5Q-2 34 2 28L18 4Q20 1 22 1ZM17 14V28L29 21Z"></path></svg>tv</div>
       <nav id="navigation" aria-label="Разделы" hidden>
+        <button id="nav-home" class="nav-button" type="button">
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M3 10 12 3l9 7v10H15v-7H9v7H3z"></path></svg>Главная
+        </button>
         <button id="nav-my" class="nav-button" type="button">
           <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M12 2l3.1 6.6 7.3.9-5.3 5.1 1.4 7.2-6.5-3.6-6.5 3.6 1.4-7.2-5.3-5.1 7.3-.9Z"></path></svg>Избранное
         </button>
@@ -21,6 +28,9 @@
         </button>
         <button id="nav-movies" class="nav-button" type="button">
           <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M3 9h18v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 9 2 5l18-3 1 4ZM7 4.2l3 3.5M14 3l3 3.5"></path></svg>Фильмы
+        </button>
+        <button id="nav-channels" class="nav-button" type="button">
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="15" rx="3"></rect><path d="m8 2 4 4 4-4M7 11v5l5-2.5zM17 11v.2M17 15v.2"></path></svg>Каналы
         </button>
         <button id="nav-holiday" class="nav-button" type="button">
           <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M12 1v22M2.5 6.5l19 11M2.5 17.5l19-11M9 3l3 3 3-3m0 18-3-3-3 3M3 10l4-1-1-4m12 14-1-4 4-1M3 14l4 1-1 4M18 5l-1 4 4 1"></path></svg>Новый год
@@ -31,9 +41,9 @@
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 19v-3m6 3v-7m6 7V8m6 11V4"></path></svg>
           <span id="network-value"></span>
         </div>
-        <span id="active-profile"></span>
-        <button id="nav-settings" class="nav-button" type="button">
-          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"></circle><path d="M10 2h4l.7 2.5 2 .9 2.5-1.1 2.1 3.6-1.9 1.9v4.4l1.9 1.9-2.1 3.6-2.5-1.1-2 .9L14 22h-4l-.7-2.5-2-.9-2.5 1.1-2.1-3.6 1.9-1.9V9.8L2.7 7.9l2.1-3.6 2.5 1.1 2-.9Z"></path></svg>Настройки
+        <span id="profile-avatar" class="avatar" aria-hidden="true"></span><span id="active-profile"></span>
+        <button id="nav-settings" aria-label="Настройки" class="nav-button" type="button">
+          <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"></circle><path d="M10 2h4l.7 2.5 2 .9 2.5-1.1 2.1 3.6-1.9 1.9v4.4l1.9 1.9-2.1 3.6-2.5-1.1-2 .9L14 22h-4l-.7-2.5-2-.9-2.5 1.1-2.1-3.6 1.9-1.9V9.8L2.7 7.9l2.1-3.6 2.5 1.1 2-.9Z"></path></svg><span>Настройки</span>
         </button>
       </div>
     </header>
@@ -60,11 +70,12 @@
             <button id="sort-all" class="sort-button" type="button" aria-haspopup="menu" aria-controls="sort-menu" aria-expanded="false" hidden>По названию</button>
             <button id="sort-movies" class="sort-button" type="button" aria-haspopup="menu" aria-controls="sort-menu" aria-expanded="false" hidden>По году: новые</button>
             <button id="movie-collections" type="button" aria-haspopup="menu" aria-controls="sort-menu" aria-expanded="false" hidden>Подборки</button>
+            <button id="folders" type="button" hidden>Папки</button>
             <button id="catalog-filter" type="button" aria-haspopup="menu" aria-controls="sort-menu" aria-expanded="false">Фильтры</button>
             <button id="movies-filter" type="button" hidden>Все</button>
             <div id="search-box" class="search-box"><button id="search" class="search-button" type="button" aria-haspopup="dialog" aria-controls="search-keyboard">Поиск по названию</button></div>
             <button id="catalog-reset" type="button" aria-label="Сбросить поиск и фильтры" hidden>Сбросить</button>
-            <p id="catalog-hint" class="catalog-hint" hidden><b>OK</b> Открыть <b>Долгое OK</b> Избранное</p>
+            <p id="catalog-hint" class="catalog-hint" hidden><b>OK</b> Открыть <b>Долгое OK</b> Действия</p>
           </div>
         </div>
         <div id="content" aria-live="polite"></div>
@@ -82,8 +93,10 @@
         <button id="mark-show" type="button" data-focus="mark-show">Отметить сериал просмотренным</button>
         <button id="random-season" type="button" data-focus="random-season">Случайная серия сезона</button>
         <button id="random-show" type="button" data-focus="random-show">Случайная серия сериала</button>
-        <button id="restart-season" type="button" data-focus="restart-season">Пересмотреть сезон</button>
-        <button id="restart-show" type="button" data-focus="restart-show">Пересмотреть сериал</button>
+        <button id="cycles-new" type="button" data-focus="cycles-new">Новый пересмотр</button>
+        <button id="cycles-list" type="button" data-focus="cycles-list">Мои пересмотры</button>
+        <button id="restart-season" type="button" data-focus="restart-season">Сбросить сезон и начать</button>
+        <button id="restart-show" type="button" data-focus="restart-show">Сбросить сериал и начать</button>
       </div>
       <p id="more-warning" class="muted" aria-live="polite"></p>
     </div>
@@ -94,7 +107,7 @@
       <p id="keyboard-query" class="keyboard-query" aria-live="polite"></p>
       <div id="keyboard-suggestions" class="keyboard-row keyboard-suggestions"></div>
       <div id="keyboard-keys"></div>
-      <p class="keyboard-hint muted">Стрелки — выбор · OK — ввести · Найти — применить · Назад — отменить</p>
+      <p id="keyboard-hint" class="keyboard-hint muted">Стрелки — выбор · OK — ввести · Найти — применить · Назад — отменить</p>
     </div>
   </div>
   <div id="busy-overlay" class="busy-overlay" hidden><div><div class="spinner"></div><p>Получаем видео…</p><p class="small muted">Назад — отменить</p></div></div>
@@ -119,6 +132,13 @@
   <script src="keyboard.js"></script>
   <script src="holiday.js"></script>
   <script src="holiday-catalog.js"></script>
+  <script src="appearance.js"></script>
+  <script src="home.js"></script>
+  <script src="folders.js"></script>
+  <script src="channels.js"></script>
+  <script src="rewatch.js"></script>
+  <script src="channels-view.js"></script>
+  <script src="playback.js"></script>
   <script src="main.js"></script>
 </body>
 </html>
