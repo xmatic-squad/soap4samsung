@@ -12,7 +12,8 @@ import tarfile
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,6 +28,84 @@ def load_tool(name):
 package = load_tool("package")
 certificates = load_tool("certificates")
 preview = load_tool("preview")
+
+
+class SpeedPreviewTests(unittest.TestCase):
+    def preview(self, mock):
+        # Exercise the route and body validators without opening a socket.
+        handler = object.__new__(preview.Preview)
+        handler.server = SimpleNamespace(server_port=8765, mock_data=mock, mock_delay_ms=0, api_opener=MagicMock())
+        handler.reply = MagicMock()
+        handler.headers = {"Host": "127.0.0.1:8765", "X-API-TOKEN": "fixture-api", "X-Soap-Site-Token": "fixture-other"}
+        return handler
+
+    def request(self, handler, path, body=None):
+        handler.path = path
+        handler.reply.reset_mock()
+        if body is None:
+            handler.do_GET()
+        else:
+            payload = body.encode()
+            handler.rfile = io.BytesIO(payload)
+            handler.headers["Content-Length"] = str(len(payload))
+            handler.do_POST()
+        handler.reply.assert_called_once()
+        return handler.reply.call_args.args
+
+    def test_mock_flag_and_speed_page_are_inert_and_accepted_by_the_app(self):
+        h = self.preview(object())
+        self.assertIn(b'"mock": true', self.request(h, "/config.local.js")[1])
+        status, page, mime = self.request(h, "/site/speedtest/")
+        self.assertEqual(status, 200)
+        self.assertEqual(mime, "text/plain; charset=UTF-8")
+        script = r'''
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(0, "utf8");
+const SoapApi = require("./app/api.js");
+const api = new SoapApi({baseUrl:"/api/v2", token:"fixture-api"});
+api._request = (method, path, form, anonymous, transport) => {
+  assert.equal(method, "GET");
+  assert.equal(path, "/speedtest/");
+  assert.equal(transport.site, true);
+  return Promise.resolve(page);
+};
+api.getSpeedTest(0).then(plan => {
+  assert.deepEqual(plan.servers, ["cdn-fi2", "cdn-d1", "cdn-r6"]);
+}).catch(() => { console.error("Speed page mismatch"); process.exitCode = 1; });
+'''
+        result = subprocess.run(["node", "-e", script], cwd=ROOT, input=page, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        form = "what=save&metric=12.34%2C5.00%2C0%2C0&token=" + "0" * 40
+        reply = self.request(h, "/site/speedtest/", form)
+        self.assertEqual(reply[0], 200)
+        self.assertEqual(json.loads(reply[1]), {"ok": 1})
+        self.assertEqual(self.request(h, "/site/speedtest/", form.replace("0" * 40, "a" * 40))[0], 400)
+        h.server.api_opener.open.assert_not_called()
+
+    def test_preview_forwards_only_the_fixed_speed_save_form_and_no_token_headers(self):
+        h = self.preview(None)
+        self.assertNotIn(b'"mock"', self.request(h, "/config.local.js")[1])
+        opener = h.server.api_opener.open
+        form = "what=save&metric=12.34,5.00,0,0,7&token=" + "b" * 40
+        for path in ("/api/v2/speedtest/", "/site/speedtest", "/site/speedtest/?q=1", "/site/speedtest/1/"):
+            self.assertEqual(self.request(h, path)[0], 404)
+            self.assertEqual(self.request(h, path, form)[0], 404)
+        for body in ("", form.replace("save", "results"), form + "&what=save", form + "&extra=1",
+                     form.replace(",0,7", ",1,7"), form.replace("12.34", "NaN"),
+                     form.replace("12.34", "-1"), form.replace("5.00,0,0,7", "0,0"), form[:-1]):
+            self.assertEqual(self.request(h, "/site/speedtest/", body)[0], 400)
+        opener.assert_not_called()
+        response = opener.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = b"true"
+        for body in (None, form):
+            self.assertEqual(self.request(h, "/site/speedtest/", body)[0], 200)
+            forwarded = opener.call_args.args[0]
+            self.assertEqual(forwarded.full_url, preview.SITE + "/speedtest/")
+            self.assertEqual(forwarded.method, "GET" if body is None else "POST")
+            self.assertEqual(forwarded.data, None if body is None else form.encode())
+            self.assertIsNone(forwarded.get_header("X-api-token"))
+            self.assertIsNone(forwarded.get_header("X-soap-site-token"))
 
 
 class PreviewProxyTests(unittest.TestCase):
@@ -63,6 +142,15 @@ class PreviewProxyTests(unittest.TestCase):
                 self.assertEqual(request.get_header("Content-type"), "application/x-www-form-urlencoded")
                 self.assertEqual(request.get_header("X-api-token"), None if path.startswith("/site/") else "synthetic")
                 self.assertEqual(build.return_value.open.call_args.kwargs, {"timeout": 20})
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            stack.callback(connection.close)
+            connection.request("POST", "/site/api/v2/family/unset", "", {
+                "X-API-TOKEN": "synthetic-api", "X-Soap-Site-Token": "synthetic-website"})
+            self.assertEqual(connection.getresponse().status, 200)
+            request = build.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url, preview.SITE + "/api/v2/family/unset")
+            self.assertEqual(request.get_header("X-api-token"), "synthetic-website")
+            self.assertIsNone(request.get_header("X-soap-site-token"))
 
 
 class PreviewMockTests(unittest.TestCase):
@@ -99,6 +187,30 @@ class PreviewMockTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "application/json")
         return json.loads(data)
+
+    def test_profile_selection_and_position_allowlist(self):
+        self.assertIsNone(self.api("/family/")["selected"])
+        self.assertEqual(self.api("/family/set/2/", "POST", "fid=2"), {"ok": 1})
+        self.assertEqual(self.api("/family/")["selected"]["fid"], 2)
+        self.assertEqual(self.request("/site/api/v2/family/unset", "POST")[0], 400)
+        self.assertEqual(self.request("/site/api/v2/family/unset", "POST",
+                                     headers={"X-Soap-Site-Token": "fictional"})[0], 200)
+        self.assertEqual(self.api("/family/")["selected"]["fid"], 2)
+        self.assertEqual(self.api("/family/unset", "POST"), {"ok": 1})
+        self.assertIsNone(self.api("/family/")["selected"])
+        self.assertEqual(self.api("/play/episode/101014/savets/", "POST", "eid=101014&time=120"), {"ok": 1})
+        for path in ("/api/v2/family/set/5/", "/api/v2/family/merge", "/site/api/v2/family/remove/1/",
+                     "/api/v2/play/episode/1/savets/", "/site/api/v2/family/set/0/"):
+            self.assertEqual(self.request(path, "POST")[0], 404)
+
+    def test_movie_collections_use_only_known_paths_and_new_releases_paginate(self):
+        for path in ("new", "popular", "recommendations", "bookmarks", "new/2"):
+            status, _, page = self.request("/site/movies/" + path + "/")
+            self.assertEqual(status, 200)
+            self.assertIn(b'<ul class="grid-list"><li id="movie-', page)
+            self.assertEqual(b'href="/movies/new/2/"' in page, path == "new")
+        for path in ("other", "popular/2", "new/0", "new/1000"):
+            self.assertEqual(self.request("/site/movies/" + path + "/")[0], 404)
 
     def test_auth_accepts_nonempty_credentials_and_rejects_empty(self):
         response = self.api("/auth/", "POST", "login=fictional&password=anything")

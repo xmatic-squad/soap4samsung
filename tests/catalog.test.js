@@ -99,3 +99,93 @@ test("display title uses the first usable service title", function () {
   assert.equal(Catalog.title({soap_ru: "Сериал"}), "Сериал");
   assert.equal(Catalog.title(null), "Без названия");
 });
+
+test("oldest and latest updates keep missing or malformed data below valid rows", function () {
+  var shows = [
+    {title: "A", year: 2000, updated: null},
+    {title: "B", year: "1998", updated: "1712345678"},
+    {title: "C", year: "2020x", updated: 1700000000},
+    {title: "D", year: null, updated: 125.5}
+  ];
+  assert.deepEqual(Catalog.sort(shows, "oldest").map(function (item) { return item.title; }), ["B", "A", "C", "D"]);
+  assert.deepEqual(Catalog.sort(shows, "updated").map(function (item) { return item.title; }), ["B", "C", "A", "D"]);
+});
+
+test("title and exact release year search ignores quote and hyphen typography", function () {
+  var show = {title_ru: "«Чёрный‑белый»", title: "We're here", year: "2020"};
+  ["белый черный", "2020 we’re", "черный-белый", "2020"].forEach(function (query) {
+    assert.equal(Catalog.matches(show, query), true);
+  });
+  assert.equal(Catalog.matches(show, "202"), false);
+  assert.equal(Catalog.matches(show, "черный 2021"), false);
+  assert.equal(Catalog.matches({title: "1+1"}, "1+1"), true);
+  assert.equal(Catalog.matches({title: "11"}, "1+1"), false);
+});
+
+test("suggestions prefer title prefixes, keep remakes and ignore duplicates", function () {
+  var shows = [
+    {title: "Зелёный берег"}, {title: "Берег", year: "1980"},
+    {title: "Берег", year: 1980}, {title: "Берег", year: 2011},
+    {title: "Seashore", title_original: "Берег моря"}
+  ];
+  assert.deepEqual(Catalog.suggestions(shows, "бер"), [
+    {label: "Берег · 1980", query: "Берег 1980"},
+    {label: "Берег · 2011", query: "Берег 2011"},
+    {label: "Зелёный берег", query: "Зелёный берег"}
+  ]);
+  assert.deepEqual(Catalog.suggestions(shows, "  "), []);
+  assert.deepEqual(Catalog.suggestions(shows, "моря"), [{label: "Seashore", query: "Seashore"}]);
+  assert.deepEqual(shows.filter(Catalog.search("Берег 2011")), [shows[3]]);
+});
+
+test("movie topics are searchable in either language and ordered by number of matching movies", function () {
+  var a = Object.freeze({id: 1, title: "Lemon", year: 2015, interests: [
+    {name: "Car Action", url_name: "Car_Action"}, {name: "Car Action"}, {name: "Action"}, {name: "Rainy Cities"}
+  ], franchise: "The Yellow Line"});
+  var b = {id: 2, interests: [{name: "Action"}, {name: "Coming-of-Age"}], franchise: "The Yellow Line "};
+  var c = {id: 3, interests: [null, "<bad>", {name: " "}, {name: "<html>"}, {name: 42}], franchise: "A Journey"};
+  var movies = [a, b, c, {}, null, {interests: "Action", franchise: 42}];
+  assert.deepEqual(Catalog.genres(movies), ["Боевик", "Автомобильный боевик", "Взросление", "Rainy Cities"]);
+  assert.deepEqual(Catalog.franchises(movies), ["The Yellow Line", "A Journey"]);
+  assert.equal(Catalog.hasFranchise(b, "The Yellow Line"), true);
+  assert.equal(Catalog.hasFranchise(c, "The Yellow Line"), false);
+  assert.equal(Catalog.hasGenre(a, "Автомобильный боевик"), true);
+  assert.equal(Catalog.hasGenre(b, "Автомобильный боевик"), false);
+  assert.equal(Catalog.hasGenre(a, "Rainy Cities"), true);
+  ["боевик yellow 2015", "car line", "Lemon автомобильный", "cities", "rainy"].forEach(function (query) {
+    assert.equal(Catalog.matches(a, query), true);
+  });
+  assert.equal(Catalog.matches(a, "car journey"), false);
+  assert.equal(Catalog.matches(b, "взросление"), true);
+  assert.equal(Catalog.matches(c, "html"), false);
+  assert.deepEqual(Catalog.suggestions(movies, "автомобильный"), [{label: "Lemon · 2015", query: "Lemon 2015"}]);
+});
+
+test("series release status requires an observed value, popularity uses whole positive likes", function () {
+  [0, "0"].forEach(function (status) { assert.equal(Catalog.releaseStatus({status: status}), "running"); });
+  [1, 2, "1", "2"].forEach(function (status) { assert.equal(Catalog.releaseStatus({status: status}), "finished"); });
+  [null, undefined, "", false, true, "3", "0x0", -1, 1.5].forEach(function (status) {
+    assert.equal(Catalog.releaseStatus({status: status}), "");
+  });
+  var shows = [{title: "A", likes: 25.5}, {title: "B", likes: "11"}, {title: "C", likes: null}, {title: "D", likes: 2}];
+  assert.deepEqual(Catalog.sort(shows, "likes").map(function (show) { return show.title; }), ["B", "D", "A", "C"]);
+});
+
+test("catalog filters trust the 4k field, numeric years and known genres only", function () {
+  [null, {qualities: ["4K"]}, {"4k": "0"}, {"4k": 0}, {"4k": "true"}, {"4k": 2}].forEach(function (show) {
+    assert.equal(Catalog.has4K(show), false);
+  });
+  [true, "1", 1].forEach(function (value) { assert.equal(Catalog.has4K({"4k": value}), true); });
+  var shows = [{genres: ["Drama", "science fiction", "Science-fiction", "sports"]}, {genres: ["sport", "unknown", "__proto__", null]}, {genres: "drama"}];
+  assert.deepEqual(Catalog.genres(shows), ["Драма", "Спорт", "Фантастика"]);
+  assert.equal(Catalog.hasGenre(shows[0], "Фантастика"), true);
+  assert.equal(Catalog.hasGenre(shows[2], "Драма"), false);
+  assert.equal(Catalog.inPeriod({year: 1989}, "early"), true);
+  assert.equal(Catalog.inPeriod({year: 1990}, "early"), false);
+  assert.equal(Catalog.inPeriod({year: "2019"}, 2010), true);
+  assert.equal(Catalog.inPeriod({year: 2020}, 2010), false);
+  assert.equal(Catalog.inPeriod({year: 2020}, "recent"), true);
+  [null, "", true, 0, "20x", 1999.8, 99999].forEach(function (year) {
+    ["early", 1990, "recent"].forEach(function (period) { assert.equal(Catalog.inPeriod({year: year}, period), false); });
+  });
+});

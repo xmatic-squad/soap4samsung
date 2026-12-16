@@ -24,6 +24,7 @@ function fakeTransport(t, responses) {
     this.status = next.status === undefined ? 200 : next.status;
     this.responseText = next.raw === undefined ? JSON.stringify(next.body) : next.raw;
     if (next.throw) throw new Error(next.throw);
+    if (next.defer) return;
     if (next.event) this[next.event]();
     else this.onload();
   };
@@ -180,6 +181,90 @@ test("invalid inputs and missing session are rejected before a network request",
   assert.equal(requests.length, 0);
 });
 
+test("family profiles use normalized identifiers, short names and the authenticated API", async function (t) {
+  var family = [
+    {fid: "007", name: "  Фантастика  ", extra: "private-fixture"},
+    {fid: 7, name: "Повтор"}, {fid: 14, name: "А".repeat(75)},
+    {fid: 0, name: "Недопустимый"}, {fid: 3, name: "  "}, null,
+    {fid: "7/8", name: "Испорченный"}, {fid: 8, name: {}}
+  ];
+  var requests = fakeTransport(t, [
+    {body: {family: family, selected: {fid: "007"}}},
+    {body: {ok: 1}}, {body: {ok: "1"}},
+    {body: {family: [], selected: null}},
+    {body: {ok: 1}}
+  ]);
+  var api = new SoapApi({baseUrl: "/api", token: "fixture-api"});
+  var result = await api.getProfiles();
+  var base = {id: "0", name: "Без профиля"};
+  var selected = {id: "7", name: "Фантастика"};
+  assert.deepEqual(result, {profiles: [base, selected, {id: "14", name: "А".repeat(60)}], active: selected});
+  await api.selectProfile("0014");
+  await api.selectProfile(0);
+  assert.deepEqual(await api.getProfiles(), {profiles: [base], active: base});
+  await api.savePosition(31, 129);
+  assert.deepEqual(requests.map(function (r) { return [r.method, r.url, r.body]; }), [
+    ["GET", "/api/family/", null],
+    ["POST", "/api/family/set/14/", "fid=14"],
+    ["POST", "/api/family/unset", ""],
+    ["GET", "/api/family/", null],
+    ["POST", "/api/play/episode/31/savets/", "eid=31&time=129"]
+  ]);
+  requests.forEach(function (r) {
+    assert.equal(r.withCredentials, true);
+    assert.equal(r.headers["X-API-TOKEN"], "fixture-api");
+    assert.equal(r.headers["X-Soap-Site-Token"], undefined);
+    assert.equal(r.headers["X-User-Agent"], undefined);
+  });
+});
+
+test("invalid family and episode timestamp parameters never leave the device", async function (t) {
+  var requests = fakeTransport(t, []);
+  var api = new SoapApi({token: "fixture-api"});
+  for (var value of [null, true, false, {}, [7], "", -1, 0.4, Infinity, NaN, "7/8", "1e2", "9007199254740992"]) {
+    await assert.rejects(api.getMoviePlayback(1, value), {code: "PROFILE_ERROR"});
+    await assert.rejects(api.selectProfile(value), {code: "PROFILE_ERROR"});
+    await assert.rejects(api.savePosition(value, 120), {code: "BAD_INPUT"});
+    await assert.rejects(api.savePosition(31, value), {code: "BAD_INPUT"});
+  }
+  await assert.rejects(api.savePosition(0, 120), {code: "BAD_INPUT"});
+  await assert.rejects(api.savePosition(31, 0), {code: "BAD_INPUT"});
+  await assert.rejects(api.selectProfile(), {code: "PROFILE_ERROR"});
+  api.setToken("");
+  await assert.rejects(api.getProfiles(), {code: "AUTH_REQUIRED"});
+  await assert.rejects(api.selectProfile(4), {code: "AUTH_REQUIRED"});
+  await assert.rejects(api.savePosition(31, 120), {code: "AUTH_REQUIRED"});
+  await assert.rejects(api.getMoviePlayback(1, 4), {code: "AUTH_REQUIRED"});
+  assert.equal(requests.length, 0);
+});
+
+test("unrecognized active profiles and failed writes surface sanitized errors without retries", async function (t) {
+  var family = [{fid: "7", name: "private-fixture"}];
+  var requests = fakeTransport(t, [
+    {body: {family: {}, selected: null}},
+    {body: {family: family, selected: {fid: 9}}},
+    {body: {family: family, selected: {fid: [7]}}},
+    {body: {family: family}},
+    {body: {message: "private-fixture"}},
+    {status: 401, body: {msg: "private-fixture"}},
+    {body: {msg: "private-fixture"}},
+    {body: {ok: 0, msg: "private-fixture"}},
+    {event: "ontimeout"}
+  ]);
+  var api = new SoapApi({token: "private-api"});
+  for (var i = 0; i < 4; i++) await assert.rejects(api.getProfiles(), {code: "PROFILE_ERROR"});
+  await assert.rejects(api.selectProfile(7), {code: "PROFILE_ERROR"});
+  await assert.rejects(api.selectProfile(7), {code: "AUTH_REQUIRED"});
+  for (var code of ["API_ERROR", "API_ERROR", "TIMEOUT"]) {
+    await assert.rejects(api.savePosition(31, 120), function (error) {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /private|fixture/);
+      return true;
+    });
+  }
+  assert.equal(requests.length, 9);
+});
+
 function moviePage(mid, stream) {
   return '<form action="/logout" method="post" id="exit"></form><script>' +
     'window.movieFixtureExecuted = true; cache["movie_player_' + mid + '"] = new Playerjs({' +
@@ -214,6 +299,232 @@ test("movies use their own IDs, fresh authenticated website pages and credential
     assert.equal(requests[i].headers["X-API-TOKEN"], undefined);
     assert.equal(requests[i].body, null);
   });
+});
+
+var websiteToken = '<div data:token="fixture-site_4" id="token"></div>';
+var familyGate = '<div class="chooser" id = "family"></div>' + websiteToken;
+function familyMovie(mid) {
+  return '<a class="header profile-link selected"></a>' + websiteToken +
+    moviePage(mid, "https://cdn-test.soap4youand.me/hls/fixture-" + mid + "/master.m3u8");
+}
+function nextTurn() { return new Promise(function (resolve) { setImmediate(resolve); }); }
+
+test("website family chooser uses its own token once and keeps both credentials off the CDN", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: familyGate}, {body: {ok: 1}}, {raw: familyMovie(21)}, {raw: russianManifest}, {raw: russianManifest},
+    {raw: familyMovie(22)}, {raw: russianManifest}, {raw: russianManifest}
+  ]);
+  var api = new SoapApi({token: "fixture-api"});
+  assert.equal((await api.getMoviePlayback(21, "007")).hlsBitrate, 8000000);
+  assert.equal((await api.getMoviePlayback(22, 7)).ok, 1);
+  assert.equal(requests.length, 8);
+  assert.deepEqual(requests.filter(function (r) { return r.withCredentials; }).map(function (r) {
+    return [r.method, r.url, r.body];
+  }), [
+    ["GET", "https://soap4youand.me/movies/21/", null],
+    ["POST", "https://soap4youand.me/api/v2/family/set/7/", "fid=7"],
+    ["GET", "https://soap4youand.me/movies/21/", null],
+    ["GET", "https://soap4youand.me/movies/22/", null]
+  ]);
+  requests.forEach(function (r, index) {
+    assert.equal(r.headers["X-API-TOKEN"], index === 1 ? "fixture-site_4" : undefined);
+    assert.equal(r.headers["X-Soap-Site-Token"], undefined);
+    assert.equal(r.headers["X-User-Agent"], index === 1 ? "browser: public v0.3" : undefined);
+    if (r.url.startsWith("https://cdn-")) assert.equal(r.withCredentials, false);
+  });
+  assert.equal(api.getToken(), "fixture-api");
+  assert.equal(global.movieFixtureExecuted, undefined);
+});
+
+test("preview routes family changes separately from the API, including unsetting a profile", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: familyMovie(31)}, {body: {ok: 1}}, {raw: familyMovie(31)}, {raw: russianManifest}, {raw: russianManifest},
+    {body: {ok: 1}},
+    {raw: familyMovie(32)}, {body: {ok: 1}}, {raw: familyMovie(32)}, {raw: russianManifest}, {raw: russianManifest},
+    {raw: familyMovie(33)}, {body: {ok: 1}}, {raw: familyMovie(33)}, {raw: russianManifest}, {raw: russianManifest}
+  ]);
+  var api = new SoapApi({token: "fixture-api", baseUrl: "/api/v2"});
+  await api.getMoviePlayback(31, 8);
+  await api.selectProfile(0);
+  await api.getMoviePlayback(32);
+  api.setToken("fixture-other-account");
+  await api.getMoviePlayback(33, "0");
+  var posts = requests.filter(function (r) { return r.method === "POST"; });
+  assert.deepEqual(posts.map(function (r) { return [r.url, r.body]; }), [
+    ["/site/api/v2/family/set/8/", "fid=8"],
+    ["/api/v2/family/unset", ""],
+    ["/site/api/v2/family/unset", ""],
+    ["/site/api/v2/family/unset", ""]
+  ]);
+  requests.forEach(function (r) {
+    var websitePost = r.method === "POST" && r.url.startsWith("/site/");
+    assert.equal(r.headers["X-API-TOKEN"], r === posts[1] ? "fixture-api" : undefined);
+    assert.equal(r.headers["X-Soap-Site-Token"], websitePost ? "fixture-site_4" : undefined);
+    assert.equal(r.withCredentials, !r.url.startsWith("https://cdn-"));
+  });
+});
+
+test("similar HTML attributes do not trigger the website chooser", async function (t) {
+  var html = '<div data-id="family" data-class="profile-link"></div><a class="profile-link-disabled"></a>' +
+    moviePage(7, "https://cdn-test.soap4youand.me/hls/fixture-7/master.m3u8");
+  var requests = fakeTransport(t, [{raw: html}, {raw: russianManifest}, {raw: russianManifest}]);
+  var result = await new SoapApi({token: "fixture-api"}).getMoviePlayback(7, 1);
+  assert.equal(result.ok, 1);
+  assert.ok(requests.every(function (r) { return r.method === "GET"; }));
+});
+
+test("a recurring family chooser stops after one retry and errors cannot expose page data", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: '<div id="family"></div><div data-id="token" data:token="private"></div>'},
+    {raw: '<div id="family"></div><div id="token" data:token="private/invalid"></div>'},
+    {raw: familyGate}, {raw: "private-fixture"},
+    {raw: familyGate}, {body: {ok: 0, msg: "private-fixture"}},
+    {raw: familyGate}, {status: 403, raw: "private-fixture"},
+    {raw: familyGate}, {body: {ok: 1}}, {raw: familyGate}
+  ]);
+  var api = new SoapApi({token: "fixture-api"});
+  for (var code of ["PROFILE_ERROR", "PROFILE_ERROR", "PROFILE_ERROR", "PROFILE_ERROR", "SITE_AUTH_REQUIRED", "PROFILE_ERROR"]) {
+    await assert.rejects(api.getMoviePlayback(12, 4), function (error) {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /fixture|private|https?:|token/);
+      return true;
+    });
+  }
+  assert.equal(requests.length, 11);
+  assert.equal(requests.filter(function (r) { return r.method === "POST"; }).length, 4);
+  assert.ok(requests.every(function (r) { return r.withCredentials; }), "No CDN fallback on a failed profile selection");
+});
+
+test("the site profile cache updates only after the chooser has actually closed", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: familyGate}, {body: {ok: 1}}, {raw: familyGate},
+    {raw: familyMovie(14)}, {body: {ok: 1}}, {raw: familyMovie(14)}, {raw: russianManifest}, {raw: russianManifest}
+  ]);
+  var api = new SoapApi({token: "fixture-api"});
+  await assert.rejects(api.getMoviePlayback(14, 7), {code: "PROFILE_ERROR"});
+  assert.equal(requests.length, 3);
+  assert.equal((await api.getMoviePlayback(14, 7)).ok, 1);
+  assert.equal(requests.filter(function (r) { return r.method === "POST"; }).length, 2);
+});
+
+test("concurrent movies serialize website selection through the retry, then fetch HLS independently", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: familyGate}, {body: {ok: 1}, defer: true}, {raw: familyMovie(12), defer: true},
+    {raw: russianManifest, defer: true},
+    {raw: familyMovie(13)}, {raw: russianManifest}, {raw: russianManifest},
+    {raw: russianManifest}
+  ]);
+  var api = new SoapApi({token: "fixture-api", siteBaseUrl: "/site"});
+  var first = api.getMoviePlayback(12, 7);
+  var second = api.getMoviePlayback(13, 7);
+  await nextTurn();
+  assert.deepEqual(requests.map(function (r) { return r.url; }), ["/site/movies/12/", "/site/api/v2/family/set/7/"]);
+  requests[1].onload();
+  await nextTurn();
+  assert.equal(requests.length, 3, "The second movie waits for the page to reload");
+  assert.equal(requests[2].url, "/site/movies/12/");
+  requests[2].onload();
+  await nextTurn();
+  assert.equal(requests.length, 7, "The second movie does not wait for the first CDN");
+  assert.equal(requests[4].url, "/site/movies/13/");
+  assert.equal((await second).ok, 1);
+  requests[3].onload();
+  assert.equal((await first).ok, 1);
+  assert.equal(requests.filter(function (r) { return r.method === "POST"; }).length, 1);
+});
+
+test("failed site selection releases the queue for the next requested profile", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: familyGate}, {event: "ontimeout"},
+    {raw: familyGate}, {body: {ok: 1}}, {raw: familyMovie(2)}, {raw: russianManifest}, {raw: russianManifest}
+  ]);
+  var api = new SoapApi({token: "fixture-api"});
+  var failed = assert.rejects(api.getMoviePlayback(1, 7), {code: "TIMEOUT"});
+  var next = api.getMoviePlayback(2, 8);
+  await failed;
+  assert.equal((await next).ok, 1);
+  assert.deepEqual(requests.filter(function (r) { return r.method === "POST"; }).map(function (r) { return r.body; }), ["fid=7", "fid=8"]);
+});
+
+test("changing account cancels stale website GETs and queued movies before they can fetch HLS", async function (t) {
+  var page = moviePage(42, "https://cdn-test.soap4youand.me/hls/fixture-42/master.m3u8");
+  var requests = fakeTransport(t, [
+    {raw: page, defer: true},
+    {raw: familyGate}, {body: {ok: 1}}, {raw: page, defer: true}
+  ]);
+  var api = new SoapApi({token: "fixture-api"});
+  for (var index of [0, 3]) {
+    var first = assert.rejects(api.getMoviePlayback(42, 4), {code: "ABORTED"});
+    var queued = assert.rejects(api.getMoviePlayback(43, 4), {code: "ABORTED"});
+    await nextTurn();
+    assert.equal(requests.length, index + 1);
+    api.setToken("fixture-next-" + index);
+    requests[index].onload();
+    await Promise.all([first, queued]);
+  }
+  assert.equal(requests.length, 4);
+});
+
+test("website renewal checks the current account and keeps the existing API login", async function (t) {
+  var requests = fakeTransport(t, [
+    {body: {logged: 1, login: "Demo"}},
+    {raw: familyGate + '<form action="/logout/" method="post"></form>'}
+  ]);
+  var api = new SoapApi({baseUrl: "/api", token: "fixture-api"});
+  await api.renewWebsite(" dEMo ", "site only&fixture");
+  assert.equal(api.getToken(), "fixture-api");
+  assert.deepEqual(requests.map(function (r) { return [r.method, r.url, r.body]; }), [
+    ["GET", "/api/auth/check/", null],
+    ["POST", "/site/login/", "login=dEMo&password=site%20only%26fixture"]
+  ]);
+  assert.equal(requests[0].headers["X-API-TOKEN"], "fixture-api");
+  assert.equal(requests[1].headers["X-API-TOKEN"], undefined);
+  assert.equal(requests[1].headers["X-Soap-Site-Token"], undefined);
+  assert.equal(requests[1].withCredentials, true);
+});
+
+test("website renewal rejects a different account and login pages without repeating the password", async function (t) {
+  var requests = fakeTransport(t, [
+    {body: {logged: 1, login: "other"}},
+    {body: {loged: 1}},
+    {body: {logged: 0}},
+    {body: {logged: 1, login: "demo"}},
+    {raw: '<form action="/login/">private-fixture</form>'}
+  ]);
+  var api = new SoapApi({token: "fixture-api"});
+  for (var code of ["WRONG_ACCOUNT", "WRONG_ACCOUNT", "AUTH_REQUIRED", "SITE_AUTH_REQUIRED"]) {
+    await assert.rejects(api.renewWebsite("demo", "private-fixture"), function (error) {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /fixture|other|demo|private/);
+      return true;
+    });
+  }
+  assert.equal(requests.filter(function (r) { return r.method === "POST"; }).length, 1);
+  assert.equal(requests.length, 5);
+  assert.equal(api.getToken(), "fixture-api");
+});
+
+test("website renewal rejects bad input locally and aborts when either response belongs to an old session", async function (t) {
+  var account = {logged: 1, login: "demo"};
+  var requests = fakeTransport(t, [
+    {body: account, defer: true},
+    {body: account}, {raw: '<form action="/logout"></form>', defer: true}
+  ]);
+  var api = new SoapApi({token: "fixture-api"});
+  for (var pair of [[{}, "fixture"], ["   ", "fixture"], ["demo", ""], ["demo", true]]) {
+    await assert.rejects(api.renewWebsite(pair[0], pair[1]), {code: "BAD_INPUT"});
+  }
+  assert.equal(requests.length, 0);
+  for (var index of [0, 2]) {
+    var pending = assert.rejects(api.renewWebsite("demo", "fixture"), {code: "ABORTED"});
+    await nextTurn();
+    assert.equal(requests.length, index + 1);
+    api.setToken("fixture-next-" + index);
+    requests[index].onload();
+    await pending;
+    assert.equal(requests.length, index + 1);
+    assert.equal(api.getToken(), "fixture-next-" + index);
+  }
 });
 
 test("missing website session requests reauthentication while an unavailable movie does not", async function (t) {
@@ -471,4 +782,172 @@ test("filtered response rejects subtitles, extra video/audio and changed selecti
     });
   }
   assert.equal(requests.length, (bad.length + 1) * 3, "Never retry the original crash-prone master");
+});
+
+test("site collections take only matching numeric grid links and preserve daily groups and order", async function (t) {
+  function item(id) { return '<li id="movie-' + id + '"><a href="/movies/' + id + '/"></a></li>'; }
+  function group(items) { return '<ul class="grid-list">' + items + '</ul>'; }
+  var header = '<form action="/logout"></form><h2>Новые фильмы</h2>';
+  var html = header + '<script>' + group(item(99)) + '</script>' + item(98) +
+    group(item(31) + item(7) + '<li id="movie-12"><a href="/movies/2/"></a></li>') +
+    group(item(7) + item(4) + '<li id="movie-3"><a href="https://example.invalid/movies/3/"></a></li>') +
+    '<a href="/movies/new/2/">Дальше</a>';
+  var requests = fakeTransport(t, [{raw: familyGate}, {body: {ok: 1}}, {raw: html},
+    {raw: header + group(item(1)) + '<a href="/movies/new/9/"></a>'},
+    {raw: '<form action="/logout/"></form><h2>Мои закладки</h2>'}]);
+  var api = new SoapApi({baseUrl: "/api", token: "fixture"});
+  assert.deepEqual(await api.getMovieCollection("new", 7), {ids: ["31", "7", "4"], next: 2});
+  assert.deepEqual(await api.getMovieCollection("new", 7, 2), {ids: ["1"], next: null});
+  assert.deepEqual(await api.getMovieCollection("bookmarks", 7), {ids: [], next: null});
+  assert.deepEqual(requests.map(function (r) { return r.url; }), [
+    "/site/movies/new/", "/site/api/v2/family/set/7/", "/site/movies/new/", "/site/movies/new/2/", "/site/movies/bookmarks/"
+  ]);
+  assert.ok(requests.every(function (r) { return r.withCredentials && !r.headers["X-API-TOKEN"]; }));
+});
+
+test("collection routes are closed and distinguish expired login, changed markup and an empty collection", async function (t) {
+  var requests = fakeTransport(t, [
+    {raw: '<form action="/login/"></form>'},
+    {raw: '<form action="/logout"></form><h2>Другая страница</h2>'},
+    {raw: '<form action="/logout"></form><h2>Вам понравится</h2><li id="movie-1"></li>'}
+  ]);
+  var api = new SoapApi({token: "fixture"});
+  for (var key of ["__proto__", "../new", ["new"], "https://example.invalid/", "/new/"]) {
+    await assert.rejects(api.getMovieCollection(key), {code: "BAD_INPUT"});
+  }
+  await assert.rejects(api.getMovieCollection("popular", 0, 2), {code: "BAD_INPUT"});
+  await assert.rejects(api.getMovieCollection("new", 0, 0), {code: "BAD_INPUT"});
+  assert.equal(requests.length, 0);
+  await assert.rejects(api.getMovieCollection("bookmarks"), {code: "SITE_AUTH_REQUIRED"});
+  await assert.rejects(api.getMovieCollection("popular"), {code: "INVALID_RESPONSE"});
+  await assert.rejects(api.getMovieCollection("recommendations"), {code: "INVALID_RESPONSE"});
+});
+
+function speedPage(country) {
+  // Synthetic HTML has neither a logout form nor any executable initialization.
+  return '<script src="/other.js"></script><script>var token = "' + "a".repeat(40) +
+    '", current_srv = "fixture", metric = [], iteration = 0, counter = null, user_country = "' + country + '";' +
+    'var http = "https"; var url = ["cdn-fi2", "cdn-d1","cdn-r6"], country = ["nl","de","ru"];' +
+    'var speedtest={init:function(){switch(user_country){case"CZ1":speedtest.add_location("cz");break;' +
+    'case"GB1":speedtest.add_location("gb1");break;case"sg":speedtest.add_location("sg");break}this.start()},' +
+    'add_location:function(c){url.push("cdn-"+c+"1");country.push(c)},' +
+    'start:function(){return {url:http+"://"+url[iteration]+".soap4youand.me/__s/speedtest/10mb.jpg?_="+new Date().getTime()}},' +
+    'save:function(){metric.splice(3,0,0);$.post("",{what:"save",metric:metric.join(","),token:token})}};</script>';
+}
+
+test("speed check gets only website HTML and submits an explicit metric list once", async function (t) {
+  var requests = fakeTransport(t, [{raw: speedPage("XX")}, {body: 1}, {raw: speedPage("GB1")}, {body: {ok: 1}}]);
+  var api = new SoapApi({baseUrl: "/api", token: "fixture-private-api"});
+  var plan = await api.getSpeedTest(0);
+  assert.deepEqual(Object.keys(plan).sort(), ["servers", "submit"]);
+  assert.deepEqual(plan.servers, ["cdn-fi2", "cdn-d1", "cdn-r6"]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "GET");
+  var metrics = ["25.02", "0", "1.50"];
+  var pending = plan.submit(metrics);
+  await assert.rejects(plan.submit(metrics), {code: "ABORTED"});
+  assert.equal(await pending, undefined);
+  assert.deepEqual(metrics, ["25.02", "0", "1.50"]);
+  assert.equal(requests[1].method, "POST");
+  assert.equal(requests[1].body, "what=save&metric=25.02%2C0%2C1.50%2C0&token=" + "a".repeat(40));
+  var regional = await api.getSpeedTest();
+  assert.deepEqual(regional.servers, ["cdn-fi2", "cdn-d1", "cdn-r6", "cdn-gb11"]);
+  await regional.submit(["1", "2", "0.00", "3.7"]);
+  assert.equal(requests[3].body, "what=save&metric=1%2C2%2C0.00%2C0%2C3.7&token=" + "a".repeat(40));
+  requests.forEach(function (r) {
+    assert.equal(r.url, "/site/speedtest/");
+    assert.ok(r.withCredentials);
+    assert.equal(r.headers["X-API-TOKEN"], undefined);
+    assert.equal(r.headers["X-Soap-Site-Token"], undefined);
+    assert.doesNotMatch(String(r.body), /fixture-private-api|results/);
+  });
+});
+
+test("speed test matches the exact region and handles a profile chooser first", async function (t) {
+  var requests = fakeTransport(t, [{raw: familyGate}, {body: {ok: 1}}, {raw: speedPage("CZ1")},
+    {raw: speedPage("CZ")}, {raw: speedPage("SG")}, {raw: speedPage("sg")}]);
+  var api = new SoapApi({token: "fixture-api"});
+  assert.equal((await api.getSpeedTest(7)).servers[3], "cdn-cz1");
+  assert.equal(requests[1].url, "https://soap4youand.me/api/v2/family/set/7/");
+  assert.notEqual(requests[1].headers["X-API-TOKEN"], "fixture-api");
+  assert.equal((await api.getSpeedTest(7)).servers.length, 3);
+  assert.equal((await api.getSpeedTest(7)).servers.length, 3);
+  assert.equal((await api.getSpeedTest(7)).servers[3], "cdn-sg1");
+});
+
+test("speed test rejects changed or ambiguous scripts without requests to arbitrary locations", async function (t) {
+  var page = speedPage("GB1");
+  var bad = [page + page, "<!--" + page + "-->", page.replace("cdn-fi2", "cdn-fi3"),
+    page.replace('cdn-d1","cdn-r6', 'cdn-r6","cdn-d1'), page.replace("cdn-r6", "attacker.invalid"),
+    page.replace("gb1", "gb2"), page.replace("gb1", "zz.invalid"), page.replace('case"sg"', 'case"GB1"'),
+    page.replace("metric.splice(3", "metric.splice(4"), page.replace("metric.join", "other.join"),
+    page.replace(".soap4youand.me/", ".other.invalid/"), page.replace('"https"', '"http"'),
+    page.replace("10mb.jpg", "50mb.jpg"), page.replace("a".repeat(40), "not-a-page-token"),
+    page.replace('$.post("",', '$.post("/other/",'), page.replace("switch(user_country)", "switch(other)")];
+  var responses = bad.map(function (raw) { return {raw: raw}; });
+  responses.push({raw: '<form action="/login/"></form>'}, {status: 403, raw: "fictional private details"});
+  var requests = fakeTransport(t, responses);
+  var api = new SoapApi({token: "fixture-api"});
+  for (var i = 0; i < bad.length; i++) {
+    await assert.rejects(api.getSpeedTest(), function (err) {
+      assert.equal(err.code, "INVALID_RESPONSE");
+      assert.doesNotMatch(err.message, /aaaa|private|invalid|script|fixture/);
+      return true;
+    });
+  }
+  await assert.rejects(api.getSpeedTest(), {code: "SITE_AUTH_REQUIRED"});
+  await assert.rejects(api.getSpeedTest(), {code: "SITE_AUTH_REQUIRED"});
+  await assert.rejects(api.getSpeedTest("bad"), {code: "PROFILE_ERROR"});
+  await assert.rejects(new SoapApi().getSpeedTest(), {code: "AUTH_REQUIRED"});
+  assert.ok(requests.every(function (r) { return r.method === "GET" && r.url === "https://soap4youand.me/speedtest/"; }));
+});
+
+test("speed submission validates every string including array holes and declared length", async function (t) {
+  var requests = fakeTransport(t, [{raw: speedPage("XX")}]);
+  var plan = await new SoapApi({token: "fixture-api"}).getSpeedTest();
+  for (var invalid of [null, "123", [], ["1", "2"], ["1", "2", "3", "4"], ["1", , "3"],
+    [0, "0", "0"], ["1", "-1", "0"], ["1.000", "2", "3"], ["1", "2,3", "4"],
+    ["1e9", "2", "3"], ["Infinity", "0", "1"], ["1", ["3"], "4"], ["1", "2", "3&token=other"]]) {
+    await assert.rejects(plan.submit(invalid), {code: "BAD_INPUT"});
+  }
+  assert.equal(requests.length, 1);
+});
+
+test("stale speed results cannot cross sign-in, profile, or measurement boundaries", async function (t) {
+  var requests = fakeTransport(t, [{raw: speedPage("XX")}, {raw: speedPage("XX")}, {body: {ok: 1}},
+    {raw: speedPage("XX")}, {raw: speedPage("XX")}, {body: true, defer: true}]);
+  var api = new SoapApi({token: "fixture-api"});
+  var metrics = ["10", "0", "4"];
+  var plan = await api.getSpeedTest();
+  api.setToken("");
+  api.setToken("fixture-api");
+  await assert.rejects(plan.submit(metrics), {code: "ABORTED"});
+  plan = await api.getSpeedTest();
+  await api.selectProfile(2);
+  await assert.rejects(plan.submit(metrics), {code: "ABORTED"});
+  plan = await api.getSpeedTest(2);
+  var next = await api.getSpeedTest(2);
+  await assert.rejects(plan.submit(metrics), {code: "ABORTED"});
+  var pending = next.submit(metrics);
+  await Promise.resolve();
+  api.setToken("another");
+  requests[5].onload();
+  await assert.rejects(pending, {code: "ABORTED"});
+  assert.equal(requests.filter(function (r) { return r.method === "POST" && r.url.endsWith("/speedtest/"); }).length, 1);
+});
+
+test("speed check rejects negative acknowledgments and never returns raw responses", async function (t) {
+  var replies = [{body: false}, {body: 0}, {body: "0"}, {body: null}, {body: {ok: 0}},
+    {body: {ok: 1, error: "private"}}, {raw: "<html>private</html>"}, {event: "ontimeout"}];
+  var requests = fakeTransport(t, replies.flatMap(function (r) { return [{raw: speedPage("XX")}, r]; }));
+  var api = new SoapApi({token: "fixture-api"});
+  for (var i = 0; i < replies.length; i++) {
+    var plan = await api.getSpeedTest();
+    await assert.rejects(plan.submit(["1", "0", "2"]), function (err) {
+      assert.equal(err.code, replies[i].event ? "TIMEOUT" : "API_ERROR");
+      assert.doesNotMatch(err.message, /private|aaaa|fixture/);
+      return true;
+    });
+  }
+  assert.equal(requests.length, replies.length * 2);
 });

@@ -12,6 +12,9 @@
     this.display = document.getElementById('keyboard-query');
     this.keys = document.getElementById('keyboard-keys');
     this.onApply = options.onApply;
+    this.suggest = options.suggest;
+    this.suggestions = document.getElementById('keyboard-suggestions');
+    this.suggestionKeys = [];
     this.language = 'ru';
     this.active = false;
     this.enterDown = false;
@@ -48,6 +51,31 @@
     this.display.textContent = this.draft || 'Введите название';
     this.display.classList.toggle('muted', !this.draft);
     this.display.scrollLeft = this.display.scrollWidth;
+    this.updateSuggestions();
+  };
+
+  SoapKeyboard.prototype.updateSuggestions = function () {
+    if (!this.suggest || !this.active) return;
+    var self = this;
+    var previous = this.suggestionKeys.indexOf(document.activeElement);
+    while (this.suggestions.firstChild) this.suggestions.removeChild(this.suggestions.firstChild);
+    this.suggestionKeys = this.suggest(this.draft).map(function (choice) {
+      var key = document.createElement('button');
+      key.type = 'button';
+      key.textContent = choice.label;
+      key.addEventListener('click', function () {
+        if (!self.active || self.enterDown) return;
+        self.draft = choice.query.slice(0, MAX_LENGTH);
+        self.close(true);
+      });
+      self.suggestions.appendChild(key);
+      return key;
+    });
+    if (previous !== -1) (this.suggestionKeys[previous] || this.suggestionKeys[0] || this.rows[1][0]).focus();
+  };
+
+  SoapKeyboard.prototype.focusRows = function () {
+    return this.suggestionKeys.length ? [this.suggestionKeys].concat(this.rows) : this.rows;
   };
 
   SoapKeyboard.prototype.edit = function (text) {
@@ -104,26 +132,27 @@
   };
 
   SoapKeyboard.prototype.move = function (code, backwards) {
+    var rows = this.focusRows();
     var row = 1;
     var column = 0;
     var found = false;
-    for (var i = 0; i < this.rows.length; i++) {
-      var index = this.rows[i].indexOf(document.activeElement);
+    for (var i = 0; i < rows.length; i++) {
+      var index = rows[i].indexOf(document.activeElement);
       if (index !== -1) { row = i; column = index; found = true; break; }
     }
     if (!found) { this.rows[row][column].focus(); return; }
     if (code === 9) {
       column += backwards ? -1 : 1;
-      if (column < 0) { row = (row + this.rows.length - 1) % this.rows.length; column = this.rows[row].length - 1; }
-      else if (column >= this.rows[row].length) { row = (row + 1) % this.rows.length; column = 0; }
+      if (column < 0) { row = (row + rows.length - 1) % rows.length; column = rows[row].length - 1; }
+      else if (column >= rows[row].length) { row = (row + 1) % rows.length; column = 0; }
     } else if (code === 37 || code === 39) {
-      column = Math.max(0, Math.min(this.rows[row].length - 1, column + (code === 37 ? -1 : 1)));
+      column = Math.max(0, Math.min(rows[row].length - 1, column + (code === 37 ? -1 : 1)));
     } else {
-      var destination = Math.max(0, Math.min(this.rows.length - 1, row + (code === 38 ? -1 : 1)));
-      column = Math.min(this.rows[destination].length - 1, Math.floor((column + 0.5) * this.rows[destination].length / this.rows[row].length));
+      var destination = Math.max(0, Math.min(rows.length - 1, row + (code === 38 ? -1 : 1)));
+      column = Math.min(rows[destination].length - 1, Math.floor((column + 0.5) * rows[destination].length / rows[row].length));
       row = destination;
     }
-    this.rows[row][column].focus();
+    rows[row][column].focus();
   };
 
   SoapKeyboard.prototype.handleKey = function (event) {
@@ -137,7 +166,7 @@
         // Use the same action as pointer clicks, then latch until keyup. This
         // also blocks the native click that some engines dispatch after Enter.
         var selected = document.activeElement;
-        if (this.rows.some(function (row) { return row.indexOf(selected) !== -1; })) selected.click();
+        if (this.focusRows().some(function (row) { return row.indexOf(selected) !== -1; })) selected.click();
         this.enterDown = true;
       }
     } else if (code === 8 || code === 46) {

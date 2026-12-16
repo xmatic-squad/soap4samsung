@@ -241,6 +241,114 @@ test("sync recomputes correction when the server catches up or episodes leave th
   assert.equal(f.store.adjustedUnwatched({sid: 1, unwatched: 1}), 1);
 });
 
+test("local-only shows use loaded episode counts when the catalog returns a placeholder zero", function () {
+  var f = fixture();
+  var item = {sid: 1, watching: 0, unwatched: 0};
+  var entries = [{season: 1, episode: 2, watched: 0}, {season: 1, episode: 1, watched: 0}];
+  assert.equal(f.store.isShowWatched(item), false);
+  f.store.syncShowEpisodes(1, entries);
+  f.store.syncShowEpisodes(1, entries.slice().reverse());
+  assert.equal(f.disk.writes.length, 1, "Opening the same show twice does not rewrite the history");
+  assert.equal(f.store.isShowWatched(item), false);
+  f.store.setWatched(episode(1, 1, 1), true, item);
+  assert.equal(f.store.adjustedUnwatched(item), 1);
+  assert.equal(f.store.isShowWatched(item), false);
+  assert.equal(f.store.setEpisodesWatched(1, entries, true, item), true);
+  var reopened = new SoapStore({storage: f.disk});
+  assert.equal(reopened.isShowWatched(item), true);
+  assert.equal(reopened.adjustedUnwatched(item), 0);
+  assert.equal(reopened.setEpisodesWatched(1, entries, false, item), true);
+  assert.equal(reopened.adjustedUnwatched(item), 2);
+  assert.equal(reopened.isShowWatched(item), false);
+  assert.equal(reopened.setEpisodesWatched(1, [], false, item), false);
+});
+
+test("bulk watches continue from the last episode numerically, independent of input and insertion order", function () {
+  var f = fixture();
+  f.store.setEpisodesWatched(1, [
+    {season: 10, episode: 3}, {season: 10, episode: 11}, {season: 2, episode: 12}
+  ], true, show(1));
+  assert.deepEqual(f.store.continueForShow(1).media, episode("1", 10, 11));
+  assert.deepEqual(f.store.continueList("show")[0], f.store.continueForShow("1"));
+  assert.equal(f.store.continueForShow("__proto__"), null);
+});
+
+test("continue skips missing episodes, zero and impossible positions without losing earlier history", function () {
+  var f = fixture();
+  f.disk.setItem(PREFIX + "show.1", JSON.stringify({schemaVersion: 1, card: show(1), episodes: {
+    "1:1": {status: "progress", positionMs: 120000, durationMs: 360000, updatedAt: 1},
+    "1:2": {status: "progress", positionMs: 0, durationMs: 360000, updatedAt: 2},
+    "1:3": {status: "progress", positionMs: 500000, durationMs: 360000, updatedAt: 3, unset: true},
+    "1:4": {status: "progress", positionMs: 90000, durationMs: 360000, updatedAt: 4}
+  }}));
+  var entries = [1, 2, 3].map(function (index) { return {season: 1, episode: index}; });
+  f.store.syncShowEpisodes(1, entries);
+  assert.equal(f.store.nextEpisodeLabel(1).episode, 1);
+  assert.equal(f.store.continueForShow(1).media.episode, 1);
+  assert.equal(f.store.resumeMs(episode(1, 1, 3), 100), 0);
+  assert.equal(f.store.effectiveWatched(episode(1, 1, 3), 1), false, "Explicit unwatch survives a corrupted position");
+  assert.equal(f.store.resumeMs(episode(1, 1, 4), 0), 85000, "Missing episodes are not erased");
+  f.store.syncShowEpisodes(1, entries.concat({season: 1, episode: 4}));
+  assert.equal(f.store.nextEpisodeLabel(1).episode, 4);
+  assert.equal(f.store.resumeMs(episode(1, 1, 5), 1e308), 0);
+});
+
+test("failed reads and writes never turn an existing history into a successful empty reset", function () {
+  var f = fixture();
+  var entries = [{season: 1, episode: 1}];
+  f.store.setWatched(episode(1, 1, 1), true);
+  f.store.saveProgress(episode(1, 2, 1), snapshot(120000, 360000, 5000));
+  var store = new SoapStore({storage: f.disk});
+  var read = f.disk.getItem;
+  f.disk.getItem = function () { f.disk.getItem = read; throw new Error("Transient read failure"); };
+  assert.equal(store.setEpisodesWatched(1, entries, false), false);
+  assert.equal(store.get(episode(1, 1, 1)).status, "watched");
+  assert.equal(store.get(episode(1, 2, 1)).positionMs, 120000);
+  f.disk.fail = true;
+  assert.equal(store.setEpisodesWatched(1, entries, false), false);
+  assert.equal(store.get(episode(1, 1, 1)).status, "watched");
+  assert.equal(store.get(episode(1, 2, 1)).positionMs, 120000);
+  f.disk.removeItem = function () { throw new Error("Cannot remove history"); };
+  assert.equal(store.reset(), false);
+  assert.equal(store.get(episode(1, 1, 1)).status, "watched");
+});
+
+test("catalog filters can skip missing storage keys while keeping remote and local statuses", function () {
+  var f = fixture();
+  f.store.toggleFavorite("show", show(17));
+  f.store.setWatched(movie(1), false);
+  f.store.setWatched(episode(2, 1, 1), true);
+  var store = new SoapStore({storage: f.disk});
+  var movies = store.knownIds("movie");
+  var shows = store.knownIds("show");
+  assert.deepEqual(Object.keys(movies), ["1"]);
+  assert.deepEqual(Object.keys(shows), ["2"]);
+  var reads = 0;
+  var get = f.disk.getItem;
+  f.disk.getItem = function (key) { reads++; return get(key); };
+  assert.equal(store.isShowWatched({sid: 1, watching: 1, unwatched: 0}, shows), true);
+  assert.equal(store.isShowWatched({sid: 1, watching: 0, unwatched: 0}, shows), false);
+  assert.equal(store.adjustedUnwatched({sid: 1, unwatched: 2}, shows), 2);
+  assert.equal(store.nextEpisodeLabel(1, shows), null);
+  assert.equal(store.effectiveWatched(movie(2), 1, movies), true);
+  assert.equal(reads, 0);
+  assert.equal(store.effectiveWatched(movie("01"), 1, movies), false);
+  assert.equal(store.effectiveWatched(episode(2, 1, 1), 0, shows), true);
+  assert.equal(reads, 2);
+  assert.equal(new SoapStore({storage: {get length() { throw new Error("Unavailable"); }}}).knownIds("movie"), null);
+});
+
+test("favorites preserve only validated catalog genres, 4K and update timestamps", function () {
+  var f = fixture();
+  f.store.toggleFavorite("show", {sid: 1, "4k": "1", updated: "1700000000",
+    genres: ["Science Fiction", "drama", " Drama ", "Science-fiction", "Action & Adventure", null, {}, "https://example.invalid", "<i>x</i>"]});
+  var reopened = new SoapStore({storage: f.disk});
+  assert.deepEqual(reopened.favorites("show")[0], {sid: "1", "4k": true, updated: 1700000000,
+    genres: ["science fiction", "drama", "science-fiction", "action & adventure"]});
+  assert.deepEqual(SoapStore.card("movie", {id: 2, "4k": "0", updated: -1, genres: "crime"}), {id: "2", "4k": false});
+  assert.deepEqual(SoapStore.card("show", {sid: 3, "4k": "yes", updated: 2.5}), {sid: "3"});
+});
+
 test("continue lists use snapshots, latest progress per show, limits and separate movie state", function () {
   var f = fixture();
   f.store.saveProgress(episode(1, 1, 1), snapshot(70000, 200000, 0), show(1, "Earlier"));
@@ -305,10 +413,11 @@ test("updates in the same clock millisecond keep the most recent progress and fa
 
 test("card snapshots have only whitelisted scalars and safe covers", function () {
   var input = {sid: 1, id: 9, title: " Title ", title_ru: "Название", title_original: "Original", soap: "Soap", soap_ru: "Сериал", year: "2026", imdb_rating: "8.1", kinopoisk_rating: 11, soap_rating: "9", unwatched: "0", runtime: "45", covers: {small: "https://images.example/small.jpg", big: "https://images.example/big.jpg"}, description: "private", token: "synthetic", stream: "https://video.example/test"};
-  assert.deepEqual(SoapStore.card("show", input), {sid: "1", title: "Title", title_ru: "Название", title_original: "Original", soap: "Soap", soap_ru: "Сериал", year: 2026, imdb_rating: 8.1, soap_rating: 9, unwatched: 0, runtime: 45, covers: {small: "https://images.example/small.jpg"}});
+  assert.deepEqual(SoapStore.card("show", input), {sid: "1", title: "Title", title_ru: "Название", title_original: "Original", soap: "Soap", soap_ru: "Сериал", year: 2026, imdb_rating: 8.1, soap_rating: 9, unwatched: 0, runtime: 45, covers: {small: "https://images.example/small.jpg", big: "https://images.example/big.jpg"}});
   assert.deepEqual(SoapStore.card("movie", {id: 1, title: {}, year: NaN, covers: {big: "http://images.example/big.jpg"}}), {id: "1", covers: {big: "http://images.example/big.jpg"}});
   ["data:image/png;base64,AAAA", "javascript:alert(1)", "//images.example/a", "file:///tmp/a", "https://", "https://images.example/a\n"].forEach(function (url) {
-    assert.equal(SoapStore.card("show", {sid: 1, covers: {small: url, big: "https://images.example/big.jpg"}}).covers, undefined);
+    assert.equal(SoapStore.card("show", {sid: 1, covers: {small: url, big: url}}).covers, undefined);
+    assert.deepEqual(SoapStore.card("show", {sid: 1, covers: {small: url, big: "https://images.example/big.jpg"}}).covers, {big: "https://images.example/big.jpg"});
   });
   assert.equal(SoapStore.card("show", null), null);
 });
@@ -457,6 +566,92 @@ test("reset removes only module data, clears caches, and permits importing again
   assert.equal(f.store.get(episode(1, 1, 1)), null);
   assert.deepEqual(f.store.favorites("show"), []);
   assert.equal(f.store.importFavoritesOnce([show(1)]), true);
+});
+
+test("the base profile keeps existing keys while family histories, corrections and imports stay separate", function () {
+  var disk = storage();
+  function open(profileId) { return new SoapStore({storage: disk, profileId: profileId}); }
+  var media = episode(3, 1, 1);
+  var legacy = open();
+  legacy.importFavoritesOnce([show(3)]);
+  legacy.setWatched(media, true, show(3));
+  legacy.saveProgress(movie(7), snapshot(120000, 360000, 15000), {id: 7, title: "Movie"});
+  assert.ok(disk.getItem(PREFIX + "show.3"));
+  assert.ok(disk.getItem(PREFIX + "movie.7"));
+  assert.equal(open("0").importFavoritesOnce([show(8)]), false);
+  assert.equal(open(0).get(media).status, "watched");
+
+  var a = open("005");
+  var b = open(50);
+  assert.equal(a.get(media), null);
+  assert.equal(a.importFavoritesOnce([show(4)]), true);
+  assert.equal(b.importFavoritesOnce([show(9)]), true);
+  a.syncShowEpisodes(3, [{season: 1, episode: 1, watched: 1}]);
+  a.setWatched(media, false, show(3));
+  a.saveProgress(media, snapshot(85000, 300000, 15000), show(3));
+  b.saveProgress(episode(4, 1, 1), snapshot(105000, 300000, 15000), show(4));
+  b.toggleFavorite("movie", {id: 7, title: "Movie"});
+  b.setWatched(movie(7), true);
+
+  assert.equal(open(5).resumeMs(media, 100), 80000);
+  assert.equal(open("5").effectiveWatched(media, 1), false);
+  assert.equal(open(5).adjustedUnwatched({sid: 3, unwatched: 0}), 1);
+  assert.equal(open("0").effectiveWatched(media, 1), true);
+  assert.equal(open(50).get(media), null);
+  assert.deepEqual(Object.keys(open(5).knownIds("show")), ["3"]);
+  assert.deepEqual(Object.keys(open(50).knownIds("show")), ["4"]);
+  assert.deepEqual(open(5).continueList("show")[0].media, episode("3", 1, 1));
+  assert.deepEqual(open(50).continueList("show")[0].media, episode("4", 1, 1));
+  assert.equal(open().continueList("movie").length, 1);
+  assert.deepEqual(open(5).continueList("movie"), []);
+  assert.equal(open(50).get(movie(7)).status, "watched");
+  assert.equal(open(5).isFavorite("movie", 7), false);
+  assert.equal(open(50).isFavorite("movie", 7), true);
+
+  disk.setItem("soap4samsung.profile.5.unrelated", "keep");
+  assert.equal(open(5).reset(), true);
+  assert.equal(open(5).get(media), null);
+  assert.equal(open(5).importFavoritesOnce([show(11)]), true);
+  assert.equal(open(50).importFavoritesOnce([]), false);
+  assert.equal(open().isFavorite("show", 3), true);
+  assert.equal(open(50).isFavorite("show", 9), true);
+  assert.equal(open("0").reset(), true);
+  assert.equal(open().get(media), null);
+  assert.equal(open("05").isFavorite("show", 11), true);
+  assert.equal(open(50).get(movie(7)).status, "watched");
+  assert.equal(disk.getItem("soap4samsung.profile.5.unrelated"), "keep");
+});
+
+test("malformed profile identifiers cannot fall back to the base profile or touch other keys", function () {
+  var disk = storage();
+  [null, "", true, {}, [5], -1, Infinity, NaN, 1.5, "1e2", "7.0", "7.9", "9007199254740992", "__proto__"].forEach(function (profileId) {
+    assert.throws(function () { new SoapStore({storage: disk, profileId: profileId}); }, /Invalid profile/);
+  });
+  assert.equal(disk.writes.length, 0);
+});
+
+test("quota eviction only touches the active profile, including when its own budget cannot shrink", function () {
+  var disk = storage();
+  var errors = [];
+  function open(profileId) {
+    return new SoapStore({storage: disk, profileId: profileId, onWriteError: function () { errors.push(profileId); }});
+  }
+  var media = episode(1, 1, 1);
+  open(0).saveProgress(media, snapshot(75000, 200000, 1000), show(1, "x".repeat(2000)));
+  open(10).saveProgress(media, snapshot(85000, 200000, 1000), show(1, "y".repeat(2000)));
+  var local = open(1);
+  local.saveProgress(media, snapshot(95000, 200000, 1000), show(1, "z".repeat(2000)));
+  disk.writes.length = 0;
+  disk.capacity = disk.bytes() + 100;
+  local.setWatched(movie(7), true, {id: 7, title: "film".repeat(350)});
+  assert.equal(open(1).get(movie(7)).status, "watched");
+  assert.equal(open(1).continueList("show").length, 0, "The active profile's snapshot was evicted");
+  assert.ok(disk.writes.every(function (key) { return key.indexOf("soap4samsung.profile.1.") === 0; }));
+  disk.capacity = disk.bytes();
+  assert.equal(open(2).setWatched(movie(9), true), null, "Another profile cannot reclaim that storage");
+  assert.deepEqual(errors, [2]);
+  assert.equal(open("0").continueForShow(1).record.positionMs, 75000);
+  assert.equal(open(10).continueForShow(1).record.positionMs, 85000);
 });
 
 test("unavailable storage reports write errors without throwing or inventing data", function () {
